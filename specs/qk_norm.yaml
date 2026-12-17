@@ -1,0 +1,41 @@
+# Qwen3-style sub-policy: per-head q/k RMSNorm + NEOX rope as one private op.
+# This is the round-trip target: the generator must re-derive the structure of
+# twist's hand-written deploy_policy/dense_llm/sub/qk_norm/ from this spec.
+variant: qk_norm
+claims: [qk_norm]
+flags: [kSubPolicyNeedsQkNorm]
+prefix: 1
+deployment: KRT_DEP_DENSE_LLM
+public_ops: [SiluAndMul, Linear, FusedAddRmsnorm, StoreKvcache, AttentionCore]
+private_ops:
+  - name: qk_norm_rope
+    counter: 0
+    dtype: BF16
+    recipe: qk_norm_rope
+    descriptor: SdkQkNormRopeDesc
+    summary: per-head q/k norm + rope
+models:
+  - arch: Qwen3ForCausalLM
+    name: Qwen3-*
+graph:
+  module_name: qk_norm
+  names:
+    prefill: dense.prefill
+    decode: dense.decode
+  templates:
+    - role: layer_chain
+      nodes:
+        - {id: 0, op: FusedAddRmsnorm, bind: [3, 0, 0]}
+        - {id: 1, op: Linear, bind: [2, 0, 1, 1, 2048, 1536]}
+        - {id: 2, op: "op:qk_norm_rope"}
+        - {id: 3, op: StoreKvcache}
+        - {id: 4, op: AttentionCore}
+        - {id: 5, op: Linear, bind: [2, 2, 3, 2, 1536, 1536]}
+        - {id: 6, op: FusedAddRmsnorm, bind: [3, 3, 5]}
+        - {id: 7, op: Linear, bind: [2, 3, 4, 3, 17920, 1536]}
+        - {id: 8, op: SiluAndMul}
+        - {id: 9, op: Linear, bind: [2, 5, 0, 4, 1536, 8960]}
+    - role: epilogue
+      nodes:
+        - {id: 10, op: FusedAddRmsnorm, bind: [3, 3, 9]}
+        - {id: 11, op: Linear, bind: [2, 3, 6, 10, 151936, 1536]}

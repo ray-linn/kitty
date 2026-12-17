@@ -1,0 +1,6 @@
+# generated artifacts (regenerate with pkgen.cli generate / discover)
+out/
+# python caches
+__pycache__/
+*.pyc
+.pytest_cache/

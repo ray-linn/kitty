@@ -1,0 +1,149 @@
+"""pkgen command line.
+
+  python -m pkgen.cli discover [--out out/discovery_report.json]
+  python -m pkgen.cli generate --spec specs/qk_norm.yaml [--out out] [--twist ../twist]
+  python -m pkgen.cli verify   --spec specs/qk_norm.yaml [--out out] [--twist ../twist]
+
+`discover` runs the torch.export front end over the bundled tiny Qwen3-style
+model and writes the GapRecords.  `generate` emits the Private Op Package.
+`verify` runs the host gates (header compile + real graph_loader accept and
+refuse) on the emitted package.
+"""
+from __future__ import annotations
+
+import argparse
+import json
+import sys
+from pathlib import Path
+
+from . import __version__
+from .spec import load_spec
+from .twist import TwistProfile
+
+PKG_ROOT = Path(__file__).resolve().parents[1]
+DEFAULT_TWIST = PKG_ROOT.parent / "twist"
+DEFAULT_OUT = PKG_ROOT / "out"
+
+
+def cmd_discover(args: argparse.Namespace) -> int:
+    sys.path.insert(0, str(PKG_ROOT / "examples"))
+    from tiny_model import example_model
+    from .atengraph import export_graph, to_dict
+    from .discovery import discover
+
+    model, inputs = example_model()
+    graph = export_graph(model, inputs)
+    result = discover(graph)
+    report = {"atengraph": to_dict(graph), "discovery": result.to_dict()}
+    out = Path(args.out)
+    out.parent.mkdir(parents=True, exist_ok=True)
+    out.write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
+    print(f"atengraph: {len(graph.nodes)} call_function nodes")
+    print(f"matched public families: {len(result.matched)}")
+    for g in result.gaps:
+        print(f"gap: {g.pattern} ({len(g.body_nodes)} body, {len(g.prep_nodes)} prep) "
+              f"-> recipe {g.suggested_recipe or '?'}")
+    print(f"plumbing: {len(result.plumbing)}  unconsumed: {len(result.unconsumed)}")
+    print(f"report -> {out}")
+    return 0
+
+
+def cmd_generate(args: argparse.Namespace) -> int:
+    profile = TwistProfile.load(args.twist)
+    spec = load_spec(args.spec)
+    from .emit import generate
+
+    manifest = generate(spec, profile, args.out)
+    op = manifest["private_ops"][0]
+    print(f"variant {manifest['variant']} prefix {manifest['prefix']} -> {args.out}")
+    for c in manifest["closure"]:
+        print(f"  closure: {c['opid']}  {c['label']}{'  (private)' if c['private'] else ''}")
+    print(f"  private op: {op['name']} slot={op['slot']} family={op['family']}")
+    print(f"  files: {len(manifest['files'])}")
+    return 0
+
+
+def cmd_verify(args: argparse.Namespace) -> int:
+    profile = TwistProfile.load(args.twist)
+    spec = load_spec(args.spec)
+    from .validate import Validator
+
+    out = Path(args.out)
+    v = Validator(profile, out, out / "_gate")
+    failures = 0
+
+    r = v.check_ops_header(spec.variant)
+    print(f"[{'OK' if r.ok else 'FAIL'}] compile {spec.variant}_ops.h")
+    if not r.ok:
+        failures += 1
+        print(r.err[-2000:])
+
+    r = v.check_policy_header(spec.variant)
+    print(f"[{'OK' if r.ok else 'FAIL'}] compile {spec.variant}_policy.h")
+    if not r.ok:
+        failures += 1
+        print(r.err[-2000:])
+
+    exe, r = v.build_gate(spec.variant)
+    print(f"[{'OK' if exe else 'FAIL'}] build graph_gate ({spec.variant})")
+    if exe is None:
+        failures += 1
+        print(r.err[-2000:])
+        return 1
+
+    sub = out / "dense_llm" / "sub" / spec.variant
+    for role in spec.graph.names:
+        g = sub / "graphs" / f"graph_{role}.graph"
+        r = v.run_gate(exe, "parse", g)
+        print(f"[{'OK' if r.ok else 'FAIL'}] graph_loader accepts graph_{role}.graph"
+              f"{'' if r.ok else ': ' + r.out.strip()}")
+        failures += 0 if r.ok else 1
+        r2 = v.run_gate(exe, "parse-public", g)
+        refused = (not r2.ok) and ("0x" in r2.out)
+        print(f"[{'OK' if refused else 'FAIL'}] graph_loader refuses graph_{role}.graph "
+              f"under public-only closure with hex identity")
+        failures += 0 if refused else 1
+
+    # CUDA compile gates (compile only; never executed — no GPU needed)
+    op_name = spec.private_ops[0].name
+    r = v.check_cuda_kernel(spec.variant, op_name)
+    if r is None:
+        print("[SKIP] nvcc compile " + op_name + ".cu (no nvcc / CUDA headers found)")
+    else:
+        print(f"[{'OK' if r.ok else 'FAIL'}] nvcc -c {op_name}.cu -> {spec.variant}_{op_name}.o"
+              f"{'' if r.ok else ': ' + r.err[-2000:]}")
+        failures += 0 if r.ok else 1
+    r = v.check_commands_tu(spec.variant)
+    if r is None:
+        print("[SKIP] g++ -fsyntax-only " + spec.variant + "_commands.cpp (no CUDA headers found)")
+    else:
+        print(f"[{'OK' if r.ok else 'FAIL'}] compile {spec.variant}_commands.cpp "
+              f"(C++20 host TU, CUDA headers on include path)"
+              f"{'' if r.ok else ': ' + r.err[-2000:]}")
+        failures += 0 if r.ok else 1
+    print("verify:", "PASS" if failures == 0 else f"FAIL ({failures})")
+    return 0 if failures == 0 else 1
+
+
+def main(argv: list[str] | None = None) -> int:
+    ap = argparse.ArgumentParser(prog="pkgen", description=__doc__)
+    ap.add_argument("--version", action="version", version=__version__)
+    sub = ap.add_subparsers(dest="cmd", required=True)
+
+    p = sub.add_parser("discover")
+    p.add_argument("--out", default=str(DEFAULT_OUT / "discovery_report.json"))
+    p.set_defaults(fn=cmd_discover)
+
+    for name, fn in (("generate", cmd_generate), ("verify", cmd_verify)):
+        p = sub.add_parser(name)
+        p.add_argument("--spec", required=True)
+        p.add_argument("--out", default=str(DEFAULT_OUT))
+        p.add_argument("--twist", default=str(DEFAULT_TWIST))
+        p.set_defaults(fn=fn)
+
+    args = ap.parse_args(argv)
+    return args.fn(args)
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
