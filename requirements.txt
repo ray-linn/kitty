@@ -1,0 +1,27 @@
+# Private Kernel Gen (pkgen) — Python dependencies
+#
+# Core (required: discovery, generation, host gates, pytest):
+torch>=2.4            # tested with 2.14.1+cpu (torch.export -> ATen graph)
+PyYAML>=6.0           # specs/*.yaml
+pytest>=8.0           # tests/
+sympy>=1.12           # offline symbolic work (planned recipes); not imported yet
+
+# ---------------------------------------------------------------------------
+# Optional: ESMFold probe (examples/esmfold_probe.py)
+# ---------------------------------------------------------------------------
+# transformers>=4.40   # tested with 5.27.1 (EsmForProteinFolding / EsmConfig)
+
+# ---------------------------------------------------------------------------
+# Optional: CUDA compile gate (nvcc -c on generated .cu, compile only, no GPU)
+#
+# The pip wheels below only supply CUDA headers (cuda_runtime.h / cuda_bf16.h /
+# nv/target). nvcc itself is NOT on PyPI (the nvidia-cuda-nvcc-cu12 wheel only
+# carries ptxas): install the NVIDIA redist "cuda_nvcc" archive, e.g.
+#   https://developer.download.nvidia.com/compute/cuda/redist/cuda_nvcc/linux-x86_64/cuda_nvcc-linux-x86_64-12.9.86-archive.tar.xz
+#   -> ~/.local/cuda_nvcc/12.9.86/bin/nvcc
+# pkgen.validate.Validator auto-discovers nvcc under ~/.local/cuda_nvcc/*/bin
+# and /usr/local/cuda*/bin; override with PKGEN_NVCC / PKGEN_CUDA_INCLUDE.
+# Without a toolchain the CUDA gates print [SKIP] instead of failing.
+# ---------------------------------------------------------------------------
+# nvidia-cuda-runtime-cu12>=12.4   # tested 12.9.79 (cuda_runtime.h, cuda_bf16.h)
+# nvidia-cuda-cccl-cu12>=12.4      # tested 12.9.27 (nv/target, libcudacxx)
