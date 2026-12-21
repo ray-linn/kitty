@@ -1,0 +1,124 @@
+# Hand-written classification of the ESMFold ATen inventory into a family plan.
+#
+# Rule: 公共有 -> 用公共; 公共没有 -> 在 policy 下开新策略.
+#   reuse            : already a public family in a deployment closure -> never regenerate
+#   new_public       : a primitive the policy root must add to ITS OWN closure
+#   plumbing         : shape/layout only, handled by tensor views, no kernel
+#   export_artifact  : functionalize/cleanup residue, must not reach generation
+#   needs_template   : allocation / index generators -> planes or init-time ops
+#   unrepresentable  : host-side or data-dependent, must be lifted out of the graph
+#   private_candidate: a composite that a recipe must recognize and fuse
+#
+# Every target in the inventory must appear exactly once; an unclassified target
+# fails the bootstrap instead of silently becoming a private op.
+deployment: protein_fold
+deployment_symbol: KRT_DEP_PROTEIN_FOLD
+deployment_id: 5          # next after KRT_DEP_VULKAN_POLICY = 4
+family_number_base: 64    # 43..63 left as slack for dense_llm in-flight families
+dtype: BF16
+arch: ESMFold
+source_report: out/esmfold_discovery_report.json
+
+buckets:
+  reuse:
+    aten.linear.default: Linear
+
+  new_public:
+    aten.layer_norm.default: {family: LayerNorm, note: "normalized_shape + eps, affine"}
+    aten.softmax.int: {family: Softmax, note: "dim=-1, masked rows still finite"}
+    aten.matmul.default: {family: MatMul, note: "2D/3D batched, no bias"}
+    aten.mul.Tensor: {family: Mul, note: "broadcast"}
+    aten.add.Tensor: {family: Add, note: "broadcast"}
+    aten.sub.Tensor: {family: Sub, note: "broadcast"}
+    aten.div.Tensor: {family: Div, note: "broadcast"}
+    aten.neg.default: {family: Neg}
+    aten.relu.default: {family: Relu}
+    aten.sigmoid.default: {family: Sigmoid}
+    aten.erf.default: {family: Erf}
+    aten.softplus.default: {family: Softplus}
+    aten.pow.Tensor_Scalar: {family: Pow, note: "scalar exponent only"}
+    aten.sqrt.default: {family: Sqrt}
+    aten.reciprocal.default: {family: Reciprocal}
+    aten.rsub.Scalar: {family: Rsub, note: "scalar lhs"}
+    aten.sum.dim_IntList: {family: ReduceSum, note: "dim list + keepdim"}
+    aten.sum.default: {family: ReduceSum, note: "dim list + keepdim"}
+    aten.max.default: {family: ReduceMax, note: "full reduce, values only"}
+    aten.clamp.default: {family: Clamp}
+    aten.masked_fill.Scalar: {family: MaskedFill, note: "scalar value"}
+    aten.where.ScalarOther: {family: Where, note: "cond ? x : scalar"}
+    aten.cumsum.default: {family: Cumsum}
+    aten.cos.default: {family: Cos}
+    aten.sin.default: {family: Sin}
+    aten.cross.default: {family: Cross, note: "dim=-1, 3-vector"}
+    aten.linalg_norm.default: {family: VectorNorm, note: "ord/keepdim subset"}
+    aten.embedding.default: {family: Embedding, note: "gather by index table"}
+    aten.index.Tensor: {family: Gather, note: "table lookup by position ids"}
+    aten.eq.Scalar: {family: Compare, note: "eq/ne/lt/le/gt/ge -> mask"}
+    aten.ne.Scalar: {family: Compare, note: "eq/ne/lt/le/gt/ge -> mask"}
+    aten.eq.Tensor: {family: Compare, note: "eq/ne/lt/le/gt/ge -> mask"}
+    aten.ge.Scalar: {family: Compare, note: "eq/ne/lt/le/gt/ge -> mask"}
+    aten.gt.Tensor: {family: Compare, note: "eq/ne/lt/le/gt/ge -> mask"}
+    aten.__and__.Tensor: {family: LogicalAnd, note: "bool mask conjunction"}
+
+  plumbing:
+    - aten.select.int
+    - getitem
+    - aten.unsqueeze.default
+    - aten.view.default
+    - aten.transpose.int
+    - aten.slice.Tensor
+    - aten.permute.default
+    - aten.unbind.int
+    - aten.cat.default
+    - aten.reshape.default
+    - aten.squeeze.dim
+    - aten.chunk.default
+    - aten.split.Tensor
+    - aten.split_with_sizes.default
+    - aten.expand.default
+    - aten.expand_as.default
+    - aten.contiguous.default
+    - aten.stack.default
+    - aten.dropout.default      # eval mode == identity; asserted by the exporter
+
+  export_artifact:
+    - aten.lift_fresh_copy.default
+    - aten.copy_.default
+    - aten._assert_tensor_metadata.default
+    - aten._assert_scalar.default
+    - aten.detach.default
+    - aten.detach_.default
+    - aten.to.dtype
+    - aten.to.device
+    - aten.to.dtype_layout
+    - aten.type_as.default
+    - aten.fill_.Tensor
+    - aten.index_put_.default
+    - aten.add_.Tensor
+    - aten.mul_.Tensor
+    - aten.div_.Tensor
+    - wrap_with_set_grad_enabled
+
+  needs_template:
+    - aten.arange.default
+    - aten.linspace.default
+    - aten.zeros.default
+    - aten.zeros_like.default
+    - aten.ones_like.default
+    - aten.new_ones.default
+    - aten.new_zeros.default
+    - aten.new_full.default
+    - aten.one_hot.default
+
+  unrepresentable:
+    - aten.item.default
+    - aten.nonzero.default
+    - aten.sym_size.int
+    - gt          # python magic-method residue on scalars / SymInt
+    - ge
+    - le
+    - add
+    - and_
+
+  private_candidate:
+    aten.einsum.default: "contraction pattern must be recognized from the equation, not fused blindly"

@@ -82,8 +82,9 @@ def cuda_includes(nvcc: Path) -> list[Path]:
 
 class Validator:
     def __init__(self, profile: TwistProfile, out_root: str | Path,
-                 workdir: str | Path):
+                 workdir: str | Path, deployment: str = "dense_llm"):
         self.profile = profile
+        self.deployment = deployment
         self.out_root = Path(out_root).resolve()
         self.workdir = Path(workdir).resolve()
         self.workdir.mkdir(parents=True, exist_ok=True)
@@ -99,12 +100,20 @@ class Validator:
 
     def check_ops_header(self, variant: str) -> CmdResult:
         vp = pascal(variant)
-        hdr = self.out_root / "dense_llm" / "sub" / variant / f"{variant}_ops.h"
+        hdr = self.out_root / self.deployment / "sub" / variant / f"{variant}_ops.h"
         return _run(["g++", "-std=c++17", "-fsyntax-only", "-x", "c++", str(hdr),
                      *self._incs()])
 
+    def check_policy_closure(self, header: Path, provisional: Path) -> CmdResult:
+        """Syntax-check a NEW policy root's closure before its registry patch is
+        merged: `provisional` supplies the not-yet-existing KRT_OP_* / KRT_DEP_*
+        names, so a typo in the generated header still fails here."""
+        return _run(["g++", "-std=c++17", "-fsyntax-only", "-x", "c++", str(header),
+                     "-include", str(provisional),
+                     *self._incs()])
+
     def check_policy_header(self, variant: str) -> CmdResult:
-        hdr = self.out_root / "dense_llm" / "sub" / variant / f"{variant}_policy.h"
+        hdr = self.out_root / self.deployment / "sub" / variant / f"{variant}_policy.h"
         return _run(["g++", "-std=c++17", "-fsyntax-only", "-x", "c++", str(hdr),
                      *self._incs()])
 
@@ -112,7 +121,7 @@ class Validator:
         """Negative: a header violating the baseline must FAIL to compile."""
         # the mutated copy lives next to the real header so its relative
         # include of ../../contracts/supported_ops.h still resolves
-        tmp = self.out_root / "dense_llm" / "sub" / variant / "_neg_ops.h"
+        tmp = self.out_root / self.deployment / "sub" / variant / "_neg_ops.h"
         tmp.write_text(ops_header_text, encoding="utf-8")
         try:
             return _run(["g++", "-std=c++17", "-fsyntax-only", "-x", "c++", str(tmp),
@@ -128,7 +137,7 @@ class Validator:
                str(TESTS_DIR / "cpp" / "graph_gate.cpp"),
                str(twist / "kernel/fiber/graph_loader.cpp"),
                *self._incs([twist / "kernel", twist / "kernel/kruntime"]),
-               f'-DGATE_OPS_HEADER="dense_llm/sub/{variant}/{variant}_ops.h"',
+               f'-DGATE_OPS_HEADER="{self.deployment}/sub/{variant}/{variant}_ops.h"',
                f"-DGATE_NS={variant}", f"-DGATE_OPS=k{vp}Ops",
                f"-DGATE_COUNT=k{vp}OpCount"]
         r = _run(cmd)

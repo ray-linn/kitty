@@ -56,8 +56,27 @@ cd private_kernel_gen
 PYTHONPATH=. python3 -m pkgen.cli discover                      # torch.export → out/discovery_report.json
 PYTHONPATH=. python3 -m pkgen.cli generate --spec specs/qk_norm.yaml   # 产出 Private Op Package 到 out/
 PYTHONPATH=. python3 -m pkgen.cli verify   --spec specs/qk_norm.yaml   # host 侧门禁
-python3 -m pytest -q                                            # 21 个测试（函数级 + 意图级）
+PYTHONPATH=. python3 -m pkgen.cli bootstrap --plan deployments/protein_fold.yaml  # 新 policy 根族谱草案
+python3 -m pytest -q                                            # 32 个测试（函数级 + 意图级）
 ```
+
+## 第二个 policy 根：ESMFold / protein_fold（族谱草案）
+
+规则（已确认）：**公共有 → 用公共；公共没有 → 在 policy 下开新策略**。单个融合缺口开 `sub/<variant>/`（qk_norm 属于此类），成片闭包缺口单开 policy 根（ESMFold 属于此类，`deploy_policy/protein_fold/`）。
+
+`bootstrap` 把这个判断机械化：`deployments/protein_fold.yaml` 是一张**手写分类表**，族谱里 89 种 ATen 必须逐一归类，**未分类即报错**（不允许"默认当私有算子"这种静默兜底）。分流结果：
+
+| 桶 | 数量 | 含义 |
+| --- | --- | --- |
+| `reuse` | 1 | 已在公共闭包（`Linear`），直接复用，绝不重新生成私有算子 |
+| `new_public` | 35 个调用 → **30 个新公共族** | policy 根自己的闭包要补的原语（LayerNorm/Softmax/MatMul/Compare…） |
+| `plumbing` | 19 | 只改形状布局（view/slice/permute/cat/…），由张量视图消化，无核 |
+| `export_artifact` | 16 | functionalize/导出残留（`copy_`/`lift_fresh_copy`/`_assert_*`/`to.dtype`…），不得进入生成 |
+| `needs_template` | 9 | 常量与索引生成（arange/linspace/zeros/one_hot…），落 plane 或 init 期算子 |
+| `unrepresentable` | 8 | 主机侧或数据相关（`item`/`nonzero`/`sym_size`/标量比较残留），必须提出图外 |
+| `private_candidate` | 1 | 复合体（`einsum`），必须先识别收缩模式再谈融合 |
+
+产出（`out/protein_fold/`）：`contracts/supported_ops.h`（新闭包，含复用族的**同一公共身份** `Linear = 0x0000000200000003`）、`patches/patch_krt_op_registry.txt`（`KRT_DEP_PROTEIN_FOLD = 5` + 30 条 `KRT_OP_* = 64..` 的补丁行，**不自动应用**：全局身份要人合）、`patches/pkgen_provisional_ids.h`（离线编译门禁用）、`plan.json`、`REGISTER.txt`。
 
 ## 门禁与已验证事实（external facts）
 
@@ -72,6 +91,7 @@ python3 -m pytest -q                                            # 21 个测试�
 7. **语义参考对拍**：`pkgen/recipes/qk_norm_rope.py::conformance_reference` 与逐元素朴素实现（GQA/MHA 多组几何）、`examples/tiny_model.py` 的 PyTorch 分解三方一致；v heads 逐位不变；错误几何显式抛 `ValueError`。
 8. **nvcc 实编译（只编不跑）**：`nvcc -std=c++17 -O2 -arch=sm_80 -c qk_norm_rope.cu` 通过（CUDA 12.9.86），产出 `.o` 内含 `.nv_fatbin` 设备镜像；`qk_norm_v2` 同样通过。
 9. **commands TU 实编译**：`g++ -std=c++20 -fsyntax-only <variant>_commands.cpp` 对 twist 真实 `dense_host_plane.h` + CUDA 头通过（twist host 侧是 C++20）。
+10. **新 policy 根闭包头可编译**：`g++ -std=c++17 -fsyntax-only -include patches/pkgen_provisional_ids.h contracts/supported_ops.h` 通过；负向量把 `KRT_OP_RELU` 改成 `KRT_OP_RELU_TYPO` → 必须编译失败（证明该门禁不是空过）。
 
 ### 本机 CUDA 工具链（非系统安装，用户目录自持）
 
@@ -89,3 +109,4 @@ python3 -m pytest -q                                            # 21 个测试�
 - **只编不跑**：本机无 GPU，核未在设备上执行；设备语义由参考实现对拍 + 与手写样板同构 + nvcc 实编译保证。
 - 未做 twist 整仓 CMake 构建/链接（`REGISTER.txt` 的注册行尚未落进 twist 仓，`.cu` 与 `commands.cpp` 单独编译通过，未与 DLL 链接）。
 - 已实现的配方只有 `qk_norm_rope` 一族；发现器对未知区域诚实报 `unknown_region`。
+- `protein_fold` 目前只有**族谱与闭包骨架**：30 个新公共族还没有核或委托实现，`sub/<variant>/`、图、私有配方都未生成；`KRT_DEP_PROTEIN_FOLD=5` 与族号 64..93 只是补丁草案，需要与 registry 的并发改动对账后再合。

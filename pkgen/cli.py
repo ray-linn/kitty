@@ -3,11 +3,13 @@
   python -m pkgen.cli discover [--out out/discovery_report.json]
   python -m pkgen.cli generate --spec specs/qk_norm.yaml [--out out] [--twist ../twist]
   python -m pkgen.cli verify   --spec specs/qk_norm.yaml [--out out] [--twist ../twist]
+  python -m pkgen.cli bootstrap --plan deployments/protein_fold.yaml [--out out/protein_fold]
 
 `discover` runs the torch.export front end over the bundled tiny Qwen3-style
 model and writes the GapRecords.  `generate` emits the Private Op Package.
 `verify` runs the host gates (header compile + real graph_loader accept and
-refuse) on the emitted package.
+refuse) on the emitted package.  `bootstrap` turns an operator inventory into a
+family plan for a NEW policy root (public closure + registry patch + report).
 """
 from __future__ import annotations
 
@@ -125,6 +127,49 @@ def cmd_verify(args: argparse.Namespace) -> int:
     return 0 if failures == 0 else 1
 
 
+def cmd_bootstrap(args: argparse.Namespace) -> int:
+    from .family_plan import check_partition, emit_bootstrap, load_plan
+
+    profile = TwistProfile.load(args.twist)
+    plan = load_plan(args.plan)
+    report_path = Path(args.report or plan_source(plan))
+    report = json.loads(report_path.read_text(encoding="utf-8"))
+    inventory = report.get("targets") or report["discovery"]["targets"]
+
+    errors = check_partition(plan, inventory)
+    if errors:
+        print("family plan rejected:")
+        for e in errors:
+            print("  " + e)
+        return 2
+
+    args.out = args.out or str(DEFAULT_OUT / plan.deployment)
+    out = emit_bootstrap(plan, profile, args.out, inventory)
+    fams = plan.families()
+    reused = sorted(set(plan.reuse.values()))
+    print(f"deployment {plan.deployment} ({plan.deployment_symbol}={plan.deployment_id})")
+    print(f"inventory {len(inventory)} ATen targets -> "
+          f"{len(reused)} reused + {len(fams)} new public families")
+    print(f"  plumbing {len(plan.plumbing)}  artifact {len(plan.export_artifact)}  "
+          f"template {len(plan.needs_template)}  unrepresentable {len(plan.unrepresentable)}  "
+          f"private {len(plan.private_candidate)}")
+
+    from .validate import Validator
+    v = Validator(profile, out, Path(args.out) / "_gate", deployment=plan.deployment)
+    r = v.check_policy_closure(out / "contracts" / "supported_ops.h",
+                               out / "patches" / "pkgen_provisional_ids.h")
+    print(f"[{'OK' if r.ok else 'FAIL'}] compile contracts/supported_ops.h "
+          f"(with provisional registry ids)")
+    if not r.ok:
+        print(r.err[-2000:])
+    print(f"-> {out}")
+    return 0 if r.ok else 1
+
+
+def plan_source(plan) -> str:
+    return str(PKG_ROOT / plan.source_report)
+
+
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(prog="pkgen", description=__doc__)
     ap.add_argument("--version", action="version", version=__version__)
@@ -140,6 +185,13 @@ def main(argv: list[str] | None = None) -> int:
         p.add_argument("--out", default=str(DEFAULT_OUT))
         p.add_argument("--twist", default=str(DEFAULT_TWIST))
         p.set_defaults(fn=fn)
+
+    p = sub.add_parser("bootstrap")
+    p.add_argument("--plan", required=True)
+    p.add_argument("--out", default=None)
+    p.add_argument("--report", default=None)
+    p.add_argument("--twist", default=str(DEFAULT_TWIST))
+    p.set_defaults(fn=cmd_bootstrap)
 
     args = ap.parse_args(argv)
     return args.fn(args)
