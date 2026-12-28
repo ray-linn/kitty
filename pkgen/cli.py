@@ -93,7 +93,7 @@ def cmd_verify(args: argparse.Namespace) -> int:
         print(r.err[-2000:])
         return 1
 
-    sub = out / "dense_llm" / "sub" / spec.variant
+    sub = out / "dense_llm" / "families" / spec.variant
     for role in spec.graph.names:
         g = sub / "graphs" / f"graph_{role}.graph"
         r = v.run_gate(exe, "parse", g)

@@ -1,6 +1,6 @@
 """Private Op Package spec (the generator's input contract).
 
-One spec = one sub-policy variant under deploy_policy/dense_llm/sub/<variant>/
+One spec = one model family under deploy_policy/dense_llm/families/<variant>/
 = a graph model + a private-op closure + a model registry.  Everything the
 emitter needs is here; identity numbers are resolved against TwistProfile so
 the spec carries names, not magic numbers.
@@ -74,7 +74,7 @@ class VariantSpec:
     def resolved_prefix(self, profile: TwistProfile) -> int:
         if self.prefix is not None:
             return self.prefix
-        # prefix 0 means "no private ops" in twist's sub-policy table
+        # prefix 0 means "no private ops" in twist's attention-policy table
         used = {v for k, v in profile.sub_policies.items() if k != self.variant and v}
         n = 1
         while n in used:

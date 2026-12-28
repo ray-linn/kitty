@@ -26,7 +26,7 @@ from tiny_model import example_model, qk_norm_rope_reference
 
 ROOT = Path(__file__).resolve().parents[1]
 TWIST = ROOT.parent / "twist"
-DENSE_SUB = TWIST / "deploy_policy/dense_llm/sub"
+DENSE_FAMILIES = TWIST / "deploy_policy/dense_llm/families"
 
 
 @pytest.fixture(scope="session")
@@ -43,8 +43,17 @@ def test_twist_profile_matches_headers(profile):
     fams = {o.enum_name: o.family for o in profile.public_ops}
     assert fams == {"SiluAndMul": 7, "Linear": 2, "FusedAddRmsnorm": 3,
                     "Rope": 12, "StoreKvcache": 5, "AttentionCore": 6}
-    # registered sub-policy prefixes, read from their own ops headers
-    assert profile.sub_policies == {"gqa": 0, "qk_norm": 1}
+    # registered family prefixes, read from their own ops headers
+    fam = profile.sub_policies
+    assert fam["gqa"] == 0 and fam["qk_norm"] == 1
+    assert fam["softcap"] == 2 and fam["sliding_window"] == 3
+    assert fam["query_pre_attn_scalar"] == 4
+    used = [p for p in fam.values() if p]
+    assert len(used) == len(set(used)), f"two families mint the same slot prefix: {fam}"
+    # the deployment default set is what a family REFERENCES, and the family flag
+    # enum is what a policy row may name
+    assert profile.deployment_ns == "twist::dense"
+    assert "kAttentionPolicyNeedsQkNorm" in profile.policy_flags
 
 
 def test_opid_encoding_matches_twist():
@@ -161,15 +170,15 @@ def test_recipe_reference_rejects_bad_geometry():
 
 def test_graph_emitter_rejects_bind_family_drift(profile):
     raw = (ROOT / "specs/qk_norm.yaml").read_text(encoding="utf-8")
-    bad = raw.replace("bind: [2, 0, 1, 1, 2048, 1536]", "bind: [9, 0, 1, 1, 2048, 1536]")
+    bad = raw.replace("bind: [2, 0, 1, 1]", "bind: [9, 0, 1, 1]")
     spec = load_spec(ROOT / "specs/qk_norm.yaml")
     from dataclasses import replace
     tpls = list(spec.graph.templates)
     nodes = list(tpls[0].nodes)
-    nodes[1] = replace(nodes[1], bind=(9, 0, 1, 1, 2048, 1536))
+    nodes[1] = replace(nodes[1], bind=(9, 0, 1, 1))
     tpls[0] = replace(tpls[0], nodes=tuple(nodes))
     spec.graph = replace(spec.graph, templates=tuple(tpls))
-    assert "bind: [9, 0, 1, 1, 2048, 1536]" in bad  # sanity: mutation hit the right word
+    assert "bind: [9, 0, 1, 1]" in bad  # sanity: mutation hit the right word
     with pytest.raises(ValueError, match="bind family word"):
         graph_text(spec, profile, "prefill")
 
@@ -177,7 +186,8 @@ def test_graph_emitter_rejects_bind_family_drift(profile):
 def test_prefix_allocation_skips_taken_prefixes(profile):
     spec = load_spec(ROOT / "specs/qk_norm_v2.yaml")
     assert spec.prefix is None
-    assert spec.resolved_prefix(profile) == 2
+    taken = {p for p in profile.sub_policies.values() if p}
+    assert spec.resolved_prefix(profile) == max(taken) + 1
     v1 = load_spec(ROOT / "specs/qk_norm.yaml")
     assert v1.op_id(profile, v1.private_ops[0]) != spec.op_id(profile, spec.private_ops[0])
 
@@ -216,7 +226,7 @@ def test_generated_headers_compile_with_static_asserts(generated):
 def test_header_rejects_opid_baseline_drift(generated):
     """Negative conformance: a header whose pinned opid moved must NOT compile."""
     v: Validator = generated["validator"]
-    text = (generated["out"] / "dense_llm/sub/qk_norm/qk_norm_ops.h").read_text(encoding="utf-8")
+    text = (generated["out"] / "dense_llm/families/qk_norm/qk_norm_ops.h").read_text(encoding="utf-8")
     assert "0x0200010000000003ULL" in text
     mutated = text.replace("0x0200010000000003ULL", "0x0200020000000003ULL")
     r = v.check_ops_header_expect_fail("qk_norm", mutated)
@@ -226,7 +236,7 @@ def test_header_rejects_opid_baseline_drift(generated):
 
 def test_real_graph_loader_accepts_generated_graphs(generated):
     for role in ("prefill", "decode"):
-        g = generated["out"] / f"dense_llm/sub/qk_norm/graphs/graph_{role}.graph"
+        g = generated["out"] / f"dense_llm/families/qk_norm/graphs/graph_{role}.graph"
         r = generated["validator"].run_gate(generated["gate"], "parse", g)
         assert r.ok and r.out.strip() == "OK", r.out + r.err
 
@@ -236,7 +246,7 @@ def generated_validator_profile(generated):
 
 
 def test_public_only_closure_refuses_with_hex_identity(generated):
-    g = generated["out"] / "dense_llm/sub/qk_norm/graphs/graph_prefill.graph"
+    g = generated["out"] / "dense_llm/families/qk_norm/graphs/graph_prefill.graph"
     r = generated["validator"].run_gate(generated["gate"], "parse-public", g)
     assert not r.ok
     # loader prints the offending op identity unpadded: 0x200010000000003
@@ -249,8 +259,8 @@ def test_roundtrip_structure_equals_twist_handwritten(generated):
     """Real loader dump of generated graphs == dump of twist's hand-written ones."""
     v: Validator = generated["validator"]
     for role in ("prefill", "decode"):
-        gen_g = generated["out"] / f"dense_llm/sub/qk_norm/graphs/graph_{role}.graph"
-        ref_g = DENSE_SUB / "qk_norm/graphs" / f"graph_{role}.graph"
+        gen_g = generated["out"] / f"dense_llm/families/qk_norm/graphs/graph_{role}.graph"
+        ref_g = DENSE_FAMILIES / "qk_norm/graphs" / f"graph_{role}.graph"
         a = v.run_gate(generated["gate"], "dump", gen_g)
         b = v.run_gate(generated["gate"], "dump", ref_g)
         assert a.ok and b.ok
@@ -268,8 +278,8 @@ def test_generated_commands_body_matches_twist(generated):
                 out.append(s)
         return out
 
-    gen = code_lines(generated["out"] / "dense_llm/sub/qk_norm/qk_norm_commands.cpp")
-    ref = code_lines(DENSE_SUB / "qk_norm/qk_norm_commands.cpp")
+    gen = code_lines(generated["out"] / "dense_llm/families/qk_norm/qk_norm_commands.cpp")
+    ref = code_lines(DENSE_FAMILIES / "qk_norm/qk_norm_commands.cpp")
     assert gen == ref
 
 
@@ -294,25 +304,27 @@ def test_commands_tu_syntax_compiles(generated):
 
 
 def test_generated_models_yaml_keeps_admission_rows(generated):
-    text = (generated["out"] / "dense_llm/sub/qk_norm/models.yaml").read_text(encoding="utf-8")
+    text = (generated["out"] / "dense_llm/families/qk_norm/models.yaml").read_text(encoding="utf-8")
     assert "  - arch: Qwen3ForCausalLM" in text
     assert "    name: Qwen3-*" in text
 
 
 def test_register_rows_cover_both_tables_and_cmake(generated):
-    text = (generated["out"] / "dense_llm/sub/qk_norm/REGISTER.txt").read_text(encoding="utf-8")
-    for needle in ('#include "qk_norm/qk_norm_policy.h"', "&qk_norm::kPolicy,",
+    text = (generated["out"] / "dense_llm/families/qk_norm/REGISTER.txt").read_text(encoding="utf-8")
+    for needle in ("families/attention_policies.h",
+                   '#include "qk_norm/qk_norm_policy.h"', "&qk_norm::kPolicy,",
+                   "plugin/attention_commands.cpp",
                    "{&qk_norm::kPolicy, &qk_norm::qk_norm_command},",
-                   "sub/qk_norm/qk_norm_commands.cpp", "sub/qk_norm/qk_norm_rope.cu"):
+                   "qk_norm_commands.cpp", "qk_norm_rope.cu"):
         assert needle in text
 
 
 def test_second_variant_is_a_distinct_identity(profile, tmp_path):
     spec = load_spec(ROOT / "specs/qk_norm_v2.yaml")
     manifest = generate(spec, profile, tmp_path)
-    assert manifest["prefix"] == 2
-    assert manifest["private_ops"][0]["opid"] == "0x0200020000000003"
-    assert manifest["private_ops"][0]["family"] == "0x02000200"
+    assert manifest["prefix"] == 5          # 1..4 are taken by registered families
+    assert manifest["private_ops"][0]["opid"] == "0x0200050000000003"
+    assert manifest["private_ops"][0]["family"] == "0x02000500"
     out = tmp_path
     v = Validator(profile, out, out / "_gate")
     assert v.check_ops_header("qk_norm_v2").ok
@@ -320,18 +332,18 @@ def test_second_variant_is_a_distinct_identity(profile, tmp_path):
     exe, build = v.build_gate("qk_norm_v2")
     assert exe is not None, build.err
     for role in ("prefill", "decode"):
-        g = out / f"dense_llm/sub/qk_norm_v2/graphs/graph_{role}.graph"
+        g = out / f"dense_llm/families/qk_norm_v2/graphs/graph_{role}.graph"
         assert v.run_gate(exe, "parse", g).ok
         r = v.run_gate(exe, "parse-public", g)
-        assert not r.ok and "0x200020000000003" in r.out
+        assert not r.ok and "0x200050000000003" in r.out
     # v2's private node carries its own opid, not qk_norm's
-    gtext = (out / "dense_llm/sub/qk_norm_v2/graphs/graph_prefill.graph").read_text()
-    assert "0x0200020000000003" in gtext and "0x0200010000000003" not in gtext
+    gtext = (out / "dense_llm/families/qk_norm_v2/graphs/graph_prefill.graph").read_text()
+    assert "0x0200050000000003" in gtext and "0x0200010000000003" not in gtext
     # v1's closure refuses v2's graph (different private family)
     v1out = out / "_v1"
     generate(load_spec(ROOT / "specs/qk_norm.yaml"), profile, v1out)
     v1 = Validator(profile, v1out, v1out / "_gate")
     exe1, build1 = v1.build_gate("qk_norm")
     assert exe1 is not None, build1.err
-    r = v1.run_gate(exe1, "parse", out / "dense_llm/sub/qk_norm_v2/graphs/graph_prefill.graph")
-    assert not r.ok and "0x200020000000003" in r.out
+    r = v1.run_gate(exe1, "parse", out / "dense_llm/families/qk_norm_v2/graphs/graph_prefill.graph")
+    assert not r.ok and "0x200050000000003" in r.out

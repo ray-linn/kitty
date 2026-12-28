@@ -38,14 +38,16 @@ GapRecord(pattern="qk_norm_rope", composable=False, reason=公共闭包无 per-h
 VariantSpec ── pkgen/recipes/qk_norm_rope.py（配方：核 .h/.cu + A 侧 command case + 语义参考实现）
         │  pkgen/emit.py
         ▼
-out/dense_llm/sub/<variant>/            ← 与 twist 子策略目录一一对应
-  ├─ <variant>_ops.h          闭包 = 公共族 ∪ 私有 opid + 一排 static_assert
-  ├─ <variant>_policy.h       静态 SubPolicy 记录（claims / call_sequence / closure / models.yaml / flags）
-  ├─ <variant>_commands.cpp   A 侧 handler：公共族委托 plane，私有族填 desc 走 HostNodeCommand::execute
+out/dense_llm/families/<variant>/      ← 与 twist 模型族目录一一对应
+  ├─ <variant>_ops.h          闭包 = 对 SDK 默认集的**引用** ∪ 本族**自带**的私有 opid + 一排 static_assert
+  ├─ <variant>_policy.h       静态 AttentionPolicy 行（claims / call_sequence / closure / qualified.yaml / flags）
+  ├─ <variant>_commands.cpp   A 侧 handler：默认集族委托 plane，私有族填 desc 走 HostNodeCommand::execute
   ├─ <op>.h / <op>.cu         私有核（BF16、8 warps/block、double 累加、NEOX half-split、越界 position 返回）
   ├─ graphs/graph_{prefill,decode}.graph   twist-graph v1：`module 2 <variant>` + 两模板（层链 + epilogue）
-  ├─ models.yaml              准入行（arch / fingerprint）
-  ├─ REGISTER.txt             两处注册表 + CMake 的追加行
+  ├─ qualified.yaml           准入行（arch / fingerprint），policy 行指向它
+  ├─ models.yaml              同一份准入行的别名路径（twist 族目录约定）
+  ├─ CMakeLists.txt           本族自带的构建单元（families/CMakeLists.txt 按 glob 收）
+  ├─ REGISTER.txt             两张表的追加行（数据表 + 命令表）
   └─ pkgen_manifest.json      生成指纹：opid 表、闭包、spec/recipe sha256、twist HEAD
 ```
 
@@ -78,6 +80,19 @@ python3 -m pytest -q                                            # 32 个测试�
 
 产出（`out/protein_fold/`）：`contracts/supported_ops.h`（新闭包，含复用族的**同一公共身份** `Linear = 0x0000000200000003`）、`patches/patch_krt_op_registry.txt`（`KRT_DEP_PROTEIN_FOLD = 5` + 30 条 `KRT_OP_* = 64..` 的补丁行，**不自动应用**：全局身份要人合）、`patches/pkgen_provisional_ids.h`（离线编译门禁用）、`plan.json`、`REGISTER.txt`。
 
+## 与 twist 新架构（SDK 默认集 + 族引用/自带）的对齐
+
+twist 把算子归属重画成两层：**部署默认集**（`deploy_policy/<dep>/contracts/supported_ops.h`，dense_llm 是 6 个公共族）与**模型族**（`deploy_policy/<dep>/families/<name>/`）。模型族对默认集只有两种动作——**引用**（`kSupportedOps[i]`）或**自带**（`krt_make_private_op_id` 在本部署私有域里铸一个 opid），不再各自复制一份完整闭包。
+
+生成器据此改了四处，都是"对准事实源"而不是新增语义：
+
+1. `pkgen/twist.py`：默认集从 `contracts/supported_ops.h` 读，**命名空间也从该头文件读**（`twist::dense`，不写死）；族前缀从 `families/*/*_ops.h` 的 `k<X>Prefix` 读；族 flags 的合法名字从 `families/attention_policy.h` 的 `AttentionPolicyFlag` 读（枚举值支持 `0u` / `1u << 0` 这类表达式）；发射器依赖的 `krt_ops_unique / krt_ops_owned_by / krt_op_is_private / krt_op_domain / krt_opid_slot` 若在 `kruntime` 头里找不到就直接报错，而不是发出一份编不过的头。
+2. `pkgen/emit.py`：输出目录 `sub/` → `families/`；闭包里公共族写成 `kSupportedOps[i]`（引用），私有族写成 `krt_make_private_op_id(...)`（自带）；策略行类型 `SubPolicy` → `AttentionPolicy`；`models.yaml` → `qualified.yaml`（policy 行指向它）+ 同内容的 `models.yaml`；新增本族自带 `CMakeLists.txt`。
+3. `pkgen/validate.py`：编译门禁与 `graph_gate` 的路径随目录改；`stage_validation_headers` 改为布置 `contracts/supported_ops.h` + `families/attention_policy.h`。
+4. `REGISTER.txt`：从"两表 + 中央 CMake 两行"变成"两张表"（本族 CMake 随包发布，`families/CMakeLists.txt` 靠 glob 收，中央清单不再点族名）。
+
+图侧也变了一处（twist "几何与图路径由 asset 定"）：`bind` 行不再带 `(N, K)` 词，只留 plane/weight/bias-slot。`specs/*.yaml` 已同步，往返比对因此重新逐字节相同。
+
 ## 门禁与已验证事实（external facts）
 
 `verify` / `pytest` 的判据全部取外部可复核事实，不信任生成器自述：
@@ -109,4 +124,5 @@ python3 -m pytest -q                                            # 32 个测试�
 - **只编不跑**：本机无 GPU，核未在设备上执行；设备语义由参考实现对拍 + 与手写样板同构 + nvcc 实编译保证。
 - 未做 twist 整仓 CMake 构建/链接（`REGISTER.txt` 的注册行尚未落进 twist 仓，`.cu` 与 `commands.cpp` 单独编译通过，未与 DLL 链接）。
 - 已实现的配方只有 `qk_norm_rope` 一族；发现器对未知区域诚实报 `unknown_region`。
+- `pkgen bootstrap`（protein_fold 族谱）还是旧口径：它把缺口算成"30 个新公共族 + 全局注册表补丁"。在"SDK 默认集 + 族引用/自带"下这些缺口应分成**进默认集**（LayerNorm/Softmax/MatMul 这类跨族通用）与**族自带**（protein 特有的 triangle attention/IPA/einsum 收缩），目前尚未拆分。
 - `protein_fold` 目前只有**族谱与闭包骨架**：30 个新公共族还没有核或委托实现，`sub/<variant>/`、图、私有配方都未生成；`KRT_DEP_PROTEIN_FOLD=5` 与族号 64..93 只是补丁草案，需要与 registry 的并发改动对账后再合。

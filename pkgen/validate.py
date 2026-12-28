@@ -100,7 +100,7 @@ class Validator:
 
     def check_ops_header(self, variant: str) -> CmdResult:
         vp = pascal(variant)
-        hdr = self.out_root / self.deployment / "sub" / variant / f"{variant}_ops.h"
+        hdr = self.out_root / self.deployment / "families" / variant / f"{variant}_ops.h"
         return _run(["g++", "-std=c++17", "-fsyntax-only", "-x", "c++", str(hdr),
                      *self._incs()])
 
@@ -113,7 +113,7 @@ class Validator:
                      *self._incs()])
 
     def check_policy_header(self, variant: str) -> CmdResult:
-        hdr = self.out_root / self.deployment / "sub" / variant / f"{variant}_policy.h"
+        hdr = self.out_root / self.deployment / "families" / variant / f"{variant}_policy.h"
         return _run(["g++", "-std=c++17", "-fsyntax-only", "-x", "c++", str(hdr),
                      *self._incs()])
 
@@ -121,7 +121,7 @@ class Validator:
         """Negative: a header violating the baseline must FAIL to compile."""
         # the mutated copy lives next to the real header so its relative
         # include of ../../contracts/supported_ops.h still resolves
-        tmp = self.out_root / self.deployment / "sub" / variant / "_neg_ops.h"
+        tmp = self.out_root / self.deployment / "families" / variant / "_neg_ops.h"
         tmp.write_text(ops_header_text, encoding="utf-8")
         try:
             return _run(["g++", "-std=c++17", "-fsyntax-only", "-x", "c++", str(tmp),
@@ -137,7 +137,7 @@ class Validator:
                str(TESTS_DIR / "cpp" / "graph_gate.cpp"),
                str(twist / "kernel/fiber/graph_loader.cpp"),
                *self._incs([twist / "kernel", twist / "kernel/kruntime"]),
-               f'-DGATE_OPS_HEADER="{self.deployment}/sub/{variant}/{variant}_ops.h"',
+               f'-DGATE_OPS_HEADER="{self.deployment}/families/{variant}/{variant}_ops.h"',
                f"-DGATE_NS={variant}", f"-DGATE_OPS=k{vp}Ops",
                f"-DGATE_COUNT=k{vp}OpCount"]
         r = _run(cmd)
@@ -161,7 +161,7 @@ class Validator:
         if env is None:
             return None
         nvcc, inc = env
-        sub = self.out_root / "dense_llm" / "sub" / variant
+        sub = self.out_root / "dense_llm" / "families" / variant
         obj = self.workdir / f"{variant}_{op_name}.o"
         cmd = [str(nvcc), "-std=c++17", "-O2", f"-arch={arch}", "-c",
                str(sub / f"{op_name}.cu"), "-o", str(obj),
@@ -176,13 +176,13 @@ class Validator:
             return None
         _, inc = env
         root = self.profile.root
-        src = self.out_root / "dense_llm" / "sub" / variant / f"{variant}_commands.cpp"
+        src = self.out_root / "dense_llm" / "families" / variant / f"{variant}_commands.cpp"
         cmd = ["g++", "-std=c++20", "-fsyntax-only", str(src),
                f"-I{root / 'deploy_policy/dense_llm'}",
                f"-I{self.out_root / 'dense_llm'}",
                f"-I{root / 'sdk/include'}",
                f"-I{root / 'kernel'}",
                f"-I{root / 'kernel/fiber'}",
-               f"-I{self.out_root / 'dense_llm/sub' / variant}"]
+               f"-I{self.out_root / "dense_llm/families" / variant}"]
         cmd += [f"-I{i}" for i in inc]
         return _run(cmd)

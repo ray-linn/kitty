@@ -1,7 +1,7 @@
 // graph_gate.cpp — host gate against twist's real kernel/fiber/graph_loader.
 //
 // Compile with the generated variant's ops header:
-//   -DGATE_OPS_HEADER='"dense_llm/sub/<variant>/<variant>_ops.h"'
+//   -DGATE_OPS_HEADER='"dense_llm/families/<variant>/<variant>_ops.h"'
 //   -DGATE_NS=<variant> -DGATE_OPS=k<VP>Ops -DGATE_COUNT=k<VP>OpCount
 // Modes:
 //   parse <graph>         closure = generated variant closure  -> "OK" | "ERR <msg>"
@@ -65,8 +65,8 @@ int main(int argc, char** argv) {
                                             twist::dense::kSupportedOpCount, g, err);
     } else {
         ok = twist::fiber::GraphLoaderParse(
-            argv[2], twist::dense::sub::GATE_NS::GATE_OPS,
-            twist::dense::sub::GATE_NS::GATE_COUNT, g, err);
+            argv[2], twist::dense::families::GATE_NS::GATE_OPS,
+            twist::dense::families::GATE_NS::GATE_COUNT, g, err);
     }
     if (!ok) {
         std::printf("ERR %s\n", err.c_str());

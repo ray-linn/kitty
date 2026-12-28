@@ -52,11 +52,18 @@ def _parse_enum_values(text: str, enum_name: str) -> dict[str, int]:
         token = token.strip()
         if not token:
             continue
-        mm = re.match(r"^([A-Za-z_]\w*)\s*(?:=\s*(-?\d+))?$", token)
+        mm = re.match(r"^([A-Za-z_]\w*)\s*(?:=\s*([0-9u <>|&+()\-]+))?$", token)
         if not mm:
             continue
         name = mm.group(1)
-        val = int(mm.group(2)) if mm.group(2) is not None else nxt
+        if mm.group(2) is None:
+            val = nxt
+        else:
+            # `0u`, `1u << 0`, `(1u << 1) | 4u` ...: integers and shifts only
+            expr = mm.group(2).replace("u", "").strip()
+            if not re.fullmatch(r"[0-9 <>|&+()\-]+", expr):
+                raise ValueError(f"enum {enum_name}.{name}: unsupported initializer {mm.group(2)!r}")
+            val = eval(expr, {"__builtins__": {}}, {})  # noqa: S307 - digits/operators only
         values[name] = val
         nxt = val + 1
     return values
@@ -92,8 +99,10 @@ class TwistProfile:
     dtypes: dict[str, int] = field(default_factory=dict)      # KRT_DTYPE_* -> tag
     namespaces: dict[str, int] = field(default_factory=dict)  # KRT_NS_* -> id
     families: dict[str, int] = field(default_factory=dict)    # KRT_OP_* -> family
-    public_ops: list[PublicOp] = field(default_factory=list)  # from supported_ops.h
-    sub_policies: dict[str, int] = field(default_factory=dict)  # variant -> prefix (0 = none)
+    public_ops: list[PublicOp] = field(default_factory=list)  # deployment default set
+    sub_policies: dict[str, int] = field(default_factory=dict)  # family -> prefix (0 = none)
+    deployment_ns: str = "twist::dense"        # namespace of contracts/supported_ops.h
+    policy_flags: dict[str, int] = field(default_factory=dict)  # AttentionPolicyFlag names
 
     # ── lookups ────────────────────────────────────────────────────────
     def dep(self, name: str) -> int:
@@ -142,6 +151,10 @@ class TwistProfile:
         # public closure + identities from dense_llm's supported_ops.h
         sup_path = root / "deploy_policy/dense_llm/contracts/supported_ops.h"
         sup = _strip_comments(sup_path.read_text(encoding="utf-8"))
+        ns_match = re.search(r"namespace\s+(twist::\w+)\s*\{", sup)
+        if not ns_match:
+            raise ValueError("supported_ops.h does not open a namespace twist::<deployment>")
+        prof.deployment_ns = ns_match.group(1)
         enum_body = re.search(r"enum\s+class\s+KrtOpId\s*:[^{]*\{(.*?)\};", sup, re.S)
         if not enum_body:
             raise ValueError("KrtOpId enum not found in supported_ops.h")
@@ -165,10 +178,25 @@ class TwistProfile:
             by_name = {o.enum_name: o for o in prof.public_ops}
             prof.public_ops = [by_name[n] for n in order if n in by_name]
 
-        # existing sub-policy prefixes (collision guard for new variants)
-        sub_dir = root / "deploy_policy/dense_llm/sub"
+        # attention-policy flag enum (spec.flags must name a real bit)
+        apol = (root / "deploy_policy/dense_llm/families/attention_policy.h")
+        prof.policy_flags = (_parse_enum_values(apol.read_text(encoding="utf-8"),
+                                                "AttentionPolicyFlag")
+                             if apol.exists() else {})
+
+        # deployment default set predicates the emitter's static_asserts rely on
+        preds = id64 + reg
+        for sym in ("krt_ops_unique", "krt_ops_owned_by", "krt_op_is_private",
+                    "krt_op_domain", "krt_opid_slot", "krt_op_family",
+                    "krt_make_private_op_id"):
+            if sym not in preds:
+                raise ValueError(f"kruntime headers have no {sym}; "
+                                 "the emitted closure cannot be gated")
+
+        # existing family prefixes (collision guard for new variants)
+        sub_dir = root / "deploy_policy/dense_llm/families"
         for child in sorted(sub_dir.iterdir()):
-            if not child.is_dir():
+            if not child.is_dir() or not (child / "CMakeLists.txt").exists():
                 continue
             prefix = 0
             for hdr in child.glob("*_ops.h"):
