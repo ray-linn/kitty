@@ -42,6 +42,12 @@ class NodeSpec:
     id: int
     op: str                       # public enum name (e.g. "Linear") or "op:<private>"
     bind: tuple[int, ...] = ()
+    # Declared EXPECTATION of the weight matrix face (out, in), never emitted:
+    # the graph declares slot references only, and the binding resolves m/n from
+    # the loaded slab (dense_resources.h::bind_linear → slab_matrix_dims). Kept
+    # here so conformance can assert the asset really has this face, and so a
+    # shape change in a checkpoint is caught instead of silently absorbed.
+    shape: tuple[int, int] | None = None
 
 
 @dataclass(frozen=True)
@@ -108,8 +114,10 @@ class VariantSpec:
 
 
 def _load_node(d: dict[str, Any]) -> NodeSpec:
+    shape = d.get("shape")
     return NodeSpec(id=int(d["id"]), op=str(d["op"]),
-                    bind=tuple(int(w) for w in d.get("bind", ())))
+                    bind=tuple(int(w) for w in d.get("bind", ())),
+                    shape=(int(shape[0]), int(shape[1])) if shape else None)
 
 
 def load_spec(path: str | Path) -> VariantSpec:

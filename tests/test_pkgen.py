@@ -347,3 +347,58 @@ def test_second_variant_is_a_distinct_identity(profile, tmp_path):
     assert exe1 is not None, build1.err
     r = v1.run_gate(exe1, "parse", out / "dense_llm/families/qk_norm_v2/graphs/graph_prefill.graph")
     assert not r.ok and "0x200050000000003" in r.out
+
+# ═══════════════════════════════════════════════════════════════════════════
+# Geometry is a placeholder: the graph declares slot references only
+# ═══════════════════════════════════════════════════════════════════════════
+def test_graphs_carry_slot_references_only(generated):
+    """twist resolves m/n at binding time from the loaded slab
+    (dense_resources.h::bind_linear -> slab_matrix_dims) and refuses shape
+    words outright, so an emitted graph must not carry any matrix face even
+    though the ATen graph we discovered from knew the numbers."""
+    from pkgen.emit import BIND_ARITY
+    text = (generated["out"] / "dense_llm/families/qk_norm/graphs/graph_prefill.graph")
+    body = text.read_text(encoding="utf-8")
+    for line in body.splitlines():
+        if not line.startswith("bind "):
+            continue
+        words = line.split("#")[0].split()[2:]
+        family = int(words[0])
+        arity = BIND_ARITY["Linear"] if family == 2 else BIND_ARITY["FusedAddRmsnorm"]
+        assert len(words) in arity, f"{line!r}: {len(words)} words, allowed {arity}"
+    for dim in ("2048", "1536", "17920", "8960", "151936"):
+        assert f" {dim}" not in body, f"matrix face {dim} leaked into the graph"
+
+
+def test_linear_shape_is_an_expectation_not_a_bind_word(generated):
+    m = generated["manifest"]
+    exp = m["shape_expectations"]["layer_chain"]
+    assert exp["1"] == [2048, 1536]
+    assert m["shape_expectations"]["epilogue"]["11"] == [151936, 1536]
+    # ...and the emitted graph text still has no face
+    body = (generated["out"] / "dense_llm/families/qk_norm/graphs/graph_prefill.graph")
+    assert "[" not in body.read_text(encoding="utf-8")
+
+
+def test_bind_with_shape_words_is_rejected(profile):
+    spec = load_spec(ROOT / "specs/qk_norm.yaml")
+    from dataclasses import replace
+    tpls = list(spec.graph.templates)
+    nodes = list(tpls[0].nodes)
+    nodes[1] = replace(nodes[1], bind=(2, 0, 1, 1, 2048, 1536))
+    tpls[0] = replace(tpls[0], nodes=tuple(nodes))
+    spec.graph = replace(spec.graph, templates=tuple(tpls))
+    with pytest.raises(ValueError, match="slot references only"):
+        graph_text(spec, profile, "prefill")
+
+
+def test_linear_node_without_shape_expectation_is_rejected(profile, tmp_path):
+    spec = load_spec(ROOT / "specs/qk_norm.yaml")
+    from dataclasses import replace
+    tpls = list(spec.graph.templates)
+    nodes = list(tpls[0].nodes)
+    nodes[1] = replace(nodes[1], shape=None)
+    tpls[0] = replace(tpls[0], nodes=tuple(nodes))
+    spec.graph = replace(spec.graph, templates=tuple(tpls))
+    with pytest.raises(ValueError, match="binding-time expectation"):
+        generate(spec, profile, tmp_path)

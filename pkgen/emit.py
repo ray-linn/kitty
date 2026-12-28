@@ -31,6 +31,15 @@ from .recipes import RECIPES
 from .spec import VariantSpec, pascal
 from .twist import TwistProfile, hex_opid
 
+# bind-word arity per family, INCLUDING the leading family word. The graph
+# declares slot references only: geometry is a placeholder resolved at binding
+# time from the loaded slab (dense_resources.h::bind_linear -> slab_matrix_dims,
+# "graph 仅声明槽引用；带 M/N 的旧记录在资源绑定前明确拒绝").
+BIND_ARITY: dict[str, tuple[int, ...]] = {
+    "Linear": (4, 5),            # <family> <in> <out> <w> [bias]
+    "FusedAddRmsnorm": (3,),     # <family> <in> <w>
+}
+
 # public family -> DenseHostPlane delegation (commands.cpp)
 DELEGATES: dict[str, str] = {
     "KRT_OP_FUSED_ADD_RMSNORM": "*cmd = p.rmsnorm_command(tpl, node);",
@@ -319,6 +328,13 @@ def graph_text(spec: VariantSpec, profile: TwistProfile, role: str) -> str:
                 continue
             opid = spec.graph_opid(profile, node.op)
             fam = profile.family_of(opid) & 0xFFFFFFFF
+            arity = BIND_ARITY.get(node.op if not node.op.startswith("op:") else "")
+            if arity is not None and len(node.bind) not in arity:
+                raise ValueError(
+                    f"node {node.id} ({node.op}): bind has {len(node.bind)} words, "
+                    f"allowed {arity}. The graph carries slot references only — "
+                    f"matrix faces are placeholders resolved from the loaded slab; "
+                    f"declare them under `shape:` (expectation) instead of bind words")
             if node.bind[0] != fam:
                 raise ValueError(f"node {node.id}: bind family word {node.bind[0]} != "
                                  f"opid family {fam} ({hex_opid(opid)})")
@@ -418,6 +434,17 @@ def generate(spec: VariantSpec, profile: TwistProfile, out_root: str | Path) -> 
     (sub / "graphs").mkdir(parents=True, exist_ok=True)
     written: list[str] = []
 
+    expectations: dict[str, dict[str, list[int]]] = {}
+    for tpl in spec.graph.templates:
+        for node in tpl.nodes:
+            if node.op == "Linear":
+                if node.shape is None:
+                    raise ValueError(
+                        f"{spec.variant}: Linear node {node.id} must declare `shape: "
+                        f"[out, in]` as a binding-time expectation — the graph itself "
+                        f"carries no matrix face")
+                expectations.setdefault(tpl.role, {})[str(node.id)] = list(node.shape)
+
     def put(rel: str, text: str) -> None:
         p = sub / rel
         p.parent.mkdir(parents=True, exist_ok=True)
@@ -460,6 +487,10 @@ def generate(spec: VariantSpec, profile: TwistProfile, out_root: str | Path) -> 
         "closure": [{"label": label, "opid": hex_opid(oid), "private": priv}
                     for label, oid, priv in spec.closure(profile)],
         "graphs": {role: f"graphs/graph_{role}.graph" for role in spec.graph.names},
+        # Declared, NOT emitted: the binding resolves m/n from the loaded slab and
+        # aborts if the slab face disagrees, so these are assertions to check the
+        # asset against, never graph constants.
+        "shape_expectations": expectations,
         "files": written,
     }
     put("pkgen_manifest.json", json.dumps(manifest, indent=2, ensure_ascii=False) + "\n")

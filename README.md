@@ -93,6 +93,11 @@ twist 把算子归属重画成两层：**部署默认集**（`deploy_policy/<dep
 
 图侧也变了一处（twist "几何与图路径由 asset 定"）：`bind` 行不再带 `(N, K)` 词，只留 plane/weight/bias-slot。`specs/*.yaml` 已同步，往返比对因此重新逐字节相同。
 
+**矩阵面是占位符，不是常量。** 同一族的 `(M, N)` 逐节点不同（qkv 2048×1536、o 1536×1536、gate_up 17920×1536、down 1536×8960、lm_head 151936×1536），所以它们不可能写进图：twist 在绑定期从载入的权重块解出 `m/n`（`dense_resources.h::bind_linear → slab_matrix_dims`），并用 `slab.elems == m*n` 校验；`dense_tensors.cuh` 的绑定词注释直接写明"<family> <in> <out> <w> [bias]；不接受形状字段"。生成器因此分两层处理：
+
+- **发射层**：`BIND_ARITY` 钉死每个族的词数（Linear 4 或 5，FusedAddRmsnorm 3），多一个词就报错，报错文案指向"矩阵面是绑定期占位符"。
+- **声明层**：spec 里每个 Linear 节点必须写 `shape: [out, in]`，但它只进 `pkgen_manifest.json` 的 `shape_expectations` 当作**待核对断言**（换 checkpoint 时形状变了会被抓出来），绝不进图。
+
 ## 门禁与已验证事实（external facts）
 
 `verify` / `pytest` 的判据全部取外部可复核事实，不信任生成器自述：

@@ -26,16 +26,16 @@ graph:
     - role: layer_chain
       nodes:
         - {id: 0, op: FusedAddRmsnorm, bind: [3, 0, 0]}
-        - {id: 1, op: Linear, bind: [2, 0, 1, 1]}
+        - {id: 1, op: Linear, bind: [2, 0, 1, 1], shape: [2048, 1536]}
         - {id: 2, op: "op:qk_norm_rope"}
         - {id: 3, op: StoreKvcache}
         - {id: 4, op: AttentionCore}
-        - {id: 5, op: Linear, bind: [2, 2, 3, 2, 12]}
+        - {id: 5, op: Linear, bind: [2, 2, 3, 2, 12], shape: [1536, 1536]}
         - {id: 6, op: FusedAddRmsnorm, bind: [3, 3, 5]}
-        - {id: 7, op: Linear, bind: [2, 3, 4, 3, 13]}
+        - {id: 7, op: Linear, bind: [2, 3, 4, 3, 13], shape: [17920, 1536]}
         - {id: 8, op: SiluAndMul}
-        - {id: 9, op: Linear, bind: [2, 5, 0, 4, 15]}
+        - {id: 9, op: Linear, bind: [2, 5, 0, 4, 15], shape: [1536, 8960]}
     - role: epilogue
       nodes:
         - {id: 10, op: FusedAddRmsnorm, bind: [3, 3, 9]}
-        - {id: 11, op: Linear, bind: [2, 3, 6, 10]}
+        - {id: 11, op: Linear, bind: [2, 3, 6, 10], shape: [151936, 1536]}
