@@ -131,3 +131,22 @@ twist 把算子归属重画成两层：**部署默认集**（`deploy_policy/<dep
 - 已实现的配方只有 `qk_norm_rope` 一族；发现器对未知区域诚实报 `unknown_region`。
 - `pkgen bootstrap`（protein_fold 族谱）还是旧口径：它把缺口算成"30 个新公共族 + 全局注册表补丁"。在"SDK 默认集 + 族引用/自带"下这些缺口应分成**进默认集**（LayerNorm/Softmax/MatMul 这类跨族通用）与**族自带**（protein 特有的 triangle attention/IPA/einsum 收缩），目前尚未拆分。
 - `protein_fold` 目前只有**族谱与闭包骨架**：30 个新公共族还没有核或委托实现，`sub/<variant>/`、图、私有配方都未生成；`KRT_DEP_PROTEIN_FOLD=5` 与族号 64..93 只是补丁草案，需要与 registry 的并发改动对账后再合。
+
+## twist 侧的两个补丁（`twist_patches/`）
+
+`twist_patches/0001-*.patch`、`twist_patches/0002-*.patch` 是提交给 twist 的
+`git format-patch`，基线 `twist-op-race @ 27a70e0`：
+
+```sh
+cd twist && git am ../private_kernel_gen/twist_patches/*.patch
+```
+
+- **0001 head_dim 单求解器**：`AttentionPolicy` 增 `seat_head_dim`，
+  `verify_policy_seat()` 在 geom 定稿后唯一校验一次 —— policy 只接受 config 派生的
+  形状，选错族就带两个数字拒绝装载。
+- **0002 callgraph DSL**：`families/callgraph_dsl.h` + `devtool/callgraph/`。作者写
+  `chain()`，id/边/topo/bind 全推导；`--check` 要求六族 12 个图**逐 token 相同**，
+  `--selftest` 给负向量。
+
+`tests/test_twist_seat.py` 跑 0001 的向量：twist 检出未合补丁时 SKIP（不是 PASS），
+合了才真正跑。

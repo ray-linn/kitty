@@ -1,0 +1,108 @@
+From 7b76ab1cfe8b70a425a13227780382794761e05d Mon Sep 17 00:00:00 2001
+From: pkgen <pkgen@local>
+Date: Tue, 29 Dec 2026 00:11:35 +0800
+Subject: [PATCH 1/2] =?UTF-8?q?dense=5Fllm:=20=E4=B8=80=E6=9D=A1=E8=B7=AF?=
+ =?UTF-8?q?=E5=BE=84=E5=AE=9A=E5=BD=A2=E7=8A=B6=20=E2=80=94=E2=80=94=20pol?=
+ =?UTF-8?q?icy=20=E5=8F=AA=E6=8E=A5=E5=8F=97=20config=20=E6=B4=BE=E7=94=9F?=
+ =?UTF-8?q?=E7=9A=84=20head=5Fdim?=
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+head_dim 有两个入口：config.json -> facts -> DenseGeom（三方决策），和
+「路由到 head_dim_256 家族」（该族 256 宽的席位隐含了形状）。后者是同一事实的
+第二次表达，选错就是「有限、确定、错」。
+
+- AttentionPolicy 增 seat_head_dim：这一行写的是哪个 head_dim 的席位，0 = 任意。
+- head_dim_256 行填 256：它拥有席位，不拥有形状。
+- verify_policy_seat() 在 geom 定稿后（build_dense_model_entry）唯一调用一次；
+  不匹配就用两个数字抛错、拒绝装载，不重算也不缩放。
+- 派生宽度仍只由 DenseGeom::qkv_w()/q_w()/head_dim 求解：linear 绑定面与
+  attention arm 读的是同一个函数，本补丁不改算术，只把「第二个入口」关掉。
+---
+ .../dense_llm/client/dense_model_source.h     | 24 +++++++++++++++++++
+ .../dense_llm/families/attention_policy.h     |  9 +++++++
+ .../head_dim_256/head_dim_256_policy.h        |  5 ++++
+ 3 files changed, 38 insertions(+)
+
+diff --git a/deploy_policy/dense_llm/client/dense_model_source.h b/deploy_policy/dense_llm/client/dense_model_source.h
+index 81515f5..9a946d7 100644
+--- a/deploy_policy/dense_llm/client/dense_model_source.h
++++ b/deploy_policy/dense_llm/client/dense_model_source.h
+@@ -391,6 +391,26 @@ inline const families::AttentionPolicy* find_attention_policy_by_name(
+         "' is registered for the registry family route (dense_llm/families/" + family + "/)");
+ }
+ 
++// A policy row may pin a kernel seat instead of a shape (AttentionPolicy::
++// seat_head_dim). The shape itself stays config-owned: config.json -> facts ->
++// DenseGeom, with DenseLinearBinding::m/n and every attention arm reading the
++// same accessors. This is the one place that ties the two together, and it
++// only accepts or refuses — never recomputes.
++inline void verify_policy_seat(const families::AttentionPolicy* policy,
++                               const twist::dense::DenseGeom& geom,
++                               const std::string& arch)
++{
++    if (policy == nullptr || policy->seat_head_dim == 0u) return;
++    if (geom.head_dim == policy->seat_head_dim) return;
++    throw std::runtime_error(
++        "dense_llm: attention policy '" + std::string(policy->name) +
++        "' is written for head_dim " + std::to_string(policy->seat_head_dim) +
++        " but " + arch + " derives head_dim " + std::to_string(geom.head_dim) +
++        " from config.json; the shape is config-owned, so route this "
++        "checkpoint to a family that serves it (or fix the model) — this "
++        "family's seats are not re-scaled");
++}
++
+ inline const families::AttentionPolicy* select_model_attention(
+     const twist::modules::model_archs::ArchFile& f, DenseModel& out)
+ {
+@@ -1046,6 +1066,10 @@ inline void build_dense_model_entry(const std::string& model_dir,
+     const std::string config_path = model_dir + "/" + kConfigName;
+     const DenseLayout layout = build_dense_layout(out.geom, out.traits, out.vocab);
+ 
++    // The pinned policy must accept the shape config.json derived. Checked
++    // once, here, because out.geom is final only after the facts are built.
++    verify_policy_seat(families::active_attention_policy(), out.geom, out.arch);
++
+     // ── 6. ModelEntry ──
+     krt::ModelAssetSpec spec{};
+     spec.model_id      = kDenseModelId;
+diff --git a/deploy_policy/dense_llm/families/attention_policy.h b/deploy_policy/dense_llm/families/attention_policy.h
+index 3c28edb..154687c 100644
+--- a/deploy_policy/dense_llm/families/attention_policy.h
++++ b/deploy_policy/dense_llm/families/attention_policy.h
+@@ -50,6 +50,15 @@ struct AttentionPolicy {
+     std::size_t        closure_count;
+     const char*        qualified_yaml;  // qualified-model list, relative to families root
+     std::uint32_t      flags;           // AttentionPolicyFlag bits
++    // Shape seat: the head_dim this row was written for, or 0 for "any".
++    //
++    // The number itself is NOT owned here. config.json -> facts -> DenseGeom
++    // stays the only solver, and DenseLinearBinding / the attention arms both
++    // read it through DenseGeom::qkv_w()/q_w()/head_dim. A row that pins a
++    // seat only *accepts* that number: verify_policy_seat() refuses a
++    // checkpoint deriving a different head_dim, so "route to another family"
++    // can never become a second, silent entrance for a shape.
++    std::uint32_t      seat_head_dim;
+ };
+ 
+ // The registered table (defined in families/attention_policies.h — one row
+diff --git a/deploy_policy/dense_llm/families/head_dim_256/head_dim_256_policy.h b/deploy_policy/dense_llm/families/head_dim_256/head_dim_256_policy.h
+index f529edd..9c75d9e 100644
+--- a/deploy_policy/dense_llm/families/head_dim_256/head_dim_256_policy.h
++++ b/deploy_policy/dense_llm/families/head_dim_256/head_dim_256_policy.h
+@@ -30,6 +30,11 @@ inline constexpr AttentionPolicy kPolicy = {
+     kHeadDim256Ops, kHeadDim256OpCount,
+     "head_dim_256/qualified.yaml",
+     kAttentionPolicyFlagNone,
++    // This row owns a kernel seat, not a shape: it is selectable only for a
++    // checkpoint whose config.json already derives head_dim 256. Anything else
++    // is refused at load (see verify_policy_seat) instead of being run through
++    // this family's 256-wide seats with a 128-wide arithmetic.
++    256u,
+ };
+ 
+ // The A-side command handler (plugin-side TU:
+-- 
+2.34.1
+

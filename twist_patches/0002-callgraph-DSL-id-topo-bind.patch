@@ -1,0 +1,789 @@
+From dabc43d443f0ee90ec21ae60bc6c58a989ca6415 Mon Sep 17 00:00:00 2001
+From: pkgen <pkgen@local>
+Date: Tue, 29 Dec 2026 00:14:32 +0800
+Subject: [PATCH 2/2] =?UTF-8?q?callgraph=20DSL=EF=BC=9A=E5=9B=BE=E8=B5=84?=
+ =?UTF-8?q?=E4=BA=A7=E7=9A=84=E5=89=8D=E7=AB=AF=EF=BC=8C=E4=BD=9C=E8=80=85?=
+ =?UTF-8?q?=E5=86=99=E9=93=BE=EF=BC=8C=E7=94=9F=E6=88=90=E5=99=A8=E7=AE=97?=
+ =?UTF-8?q?=20id/=E8=BE=B9/topo/bind?=
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+手写的 .graph 里 node id、edge_start/edge_count/preds、bind 的 family 词、
+topo 顺序全是下标级信息，人写必错且错了很安静（load 成功 / run 走错）。
+本补丁给出 C++ 前端：
+
+- families/callgraph_dsl.h：Graph/Dag 两类型。作者只写「用哪个 op、哪个平面、
+  哪个权重槽」，其余全部推导。词表不复制数值：plane/weight 别名到
+  ops/dense_tensors.cuh，op id 别名到 contracts/supported_ops.h，
+  private opid 用族自己的常量。编译期拒绝：闭包外的 op、超两个 template、
+  超 KRT_DAG_MAX_NODES、词表外的槽号、16 词以上的 bind 记录。
+- devtool/callgraph/dense_graphs.cu：一张六行表（gqa / qk_norm / softcap /
+  sliding_window / query_pre_attn_scalar / head_dim_256）+ 一条 chain()。
+  gpt_neox 是并行残差链，另一张图，不进表。
+- --check 为验收口径：重新生成 12 个图，token 流必须与已提交文件逐 token 相同；
+  --selftest 给负向量（闭包外 op / 越界槽 / 第三个 template / 跨族闭包）。
+
+不改任何运行时格式：产物仍是 graph_loader 解析的 twist-graph v1 文本。
+---
+ .../dense_llm/families/callgraph_dsl.h        | 374 ++++++++++++++++++
+ devtool/callgraph/CMakeLists.txt              |  35 ++
+ devtool/callgraph/README.md                   |  23 ++
+ devtool/callgraph/dense_graphs.cu             | 292 ++++++++++++++
+ 4 files changed, 724 insertions(+)
+ create mode 100644 deploy_policy/dense_llm/families/callgraph_dsl.h
+ create mode 100644 devtool/callgraph/CMakeLists.txt
+ create mode 100644 devtool/callgraph/README.md
+ create mode 100644 devtool/callgraph/dense_graphs.cu
+
+diff --git a/deploy_policy/dense_llm/families/callgraph_dsl.h b/deploy_policy/dense_llm/families/callgraph_dsl.h
+new file mode 100644
+index 0000000..914c2db
+--- /dev/null
++++ b/deploy_policy/dense_llm/families/callgraph_dsl.h
+@@ -0,0 +1,374 @@
++// callgraph_dsl.h — the authoring front end for this deployment's text graphs.
++//
++// A model author writes the call graph as C++ method calls; the DSL emits the
++// same `twist-graph v1` text kernel/fiber/graph_loader.cpp already parses. It
++// is a FRONT END, not a second IR: nothing is added to the file format, and a
++// family's graphs/ keeps holding plain text anyone can diff and review.
++//
++// What an author cannot express here, on purpose:
++//
++//   * node ids                — assigned in declaration order, continued across
++//                               templates. A node id is an index into the
++//                               deployment's flat binding table and into
++//                               last_node; letting an author type it is
++//                               letting them type an offset.
++//   * edge_start/edge_count/preds — derived from the chain the author wrote.
++//   * the bind family word    — it is op >> 32, the very number the loader
++//                               cross-checks against the node's opid.
++//   * a shape (M/N)           — plane and weight slots only. Every matrix face
++//                               comes from the loaded model through
++//                               DenseLinearBinding; a graph carrying a number
++//                               would be a second solver for it.
++//   * an op outside the family closure — refused at build time, opid in hand.
++//
++// The vocabulary is *aliased*, not re-typed: plane/weight slots come from
++// ops/dense_tensors.cuh, op ids from kruntime/krt_op_id64.h, so this file
++// introduces no constant of its own that could drift from the runtime's.
++
++#pragma once
++
++#include <cstdint>
++#include <memory>
++#include <stdexcept>
++#include <string>
++#include <vector>
++
++#include <kruntime/krt_op_id64.h>
++#include <twist/graph_limits.h>
++#include <twist/program_types.h>
++
++#include "../contracts/supported_ops.h"
++#include "../ops/dense_tensors.cuh"
++
++namespace twist::dense::families::dsl {
++
++// ── vocabulary, aliased from the two real sources ──────────────────────
++// Plane slots (ops/dense_tensors.cuh :: DensePlaneSlot)
++inline constexpr std::uint32_t X       = kSlotX;
++inline constexpr std::uint32_t Qkv     = kSlotQkv;
++inline constexpr std::uint32_t AttnOut = kSlotAttnOut;
++inline constexpr std::uint32_t Proj    = kSlotProj;
++inline constexpr std::uint32_t GateUp  = kSlotGateUp;
++inline constexpr std::uint32_t Act     = kSlotAct;
++inline constexpr std::uint32_t Logits  = kSlotLogits;
++inline constexpr std::uint32_t kPlaneCount = kSlotCount;
++
++// Weight slots (ops/dense_tensors.cuh :: DenseWeightSlot)
++inline constexpr std::uint32_t wAttnNorm   = kWSlotAttnNorm;
++inline constexpr std::uint32_t wQkv        = kWSlotQkv;
++inline constexpr std::uint32_t wO          = kWSlotO;
++inline constexpr std::uint32_t wGateUp     = kWSlotGateUp;
++inline constexpr std::uint32_t wDown       = kWSlotDown;
++inline constexpr std::uint32_t wPostNorm   = kWSlotPostNorm;
++inline constexpr std::uint32_t wQNorm      = kWSlotQNorm;
++inline constexpr std::uint32_t wKNorm      = kWSlotKNorm;
++inline constexpr std::uint32_t wQkvBias    = kWSlotQkvBias;
++inline constexpr std::uint32_t wFinalNorm  = kWSlotFinalNorm;
++inline constexpr std::uint32_t wLmHead     = kWSlotLmHead;
++inline constexpr std::uint32_t wUp         = kWSlotUp;
++inline constexpr std::uint32_t wOBias      = kWSlotOBias;
++inline constexpr std::uint32_t wGateUpBias = kWSlotGateUpBias;
++inline constexpr std::uint32_t wUpBias     = kWSlotUpBias;
++inline constexpr std::uint32_t wDownBias   = kWSlotDownBias;
++inline constexpr std::uint32_t kWeightCount = kWSlotCount;
++
++// Public op id in this deployment's dtype (bf16 rows). The family number and
++// the dtype byte are the runtime's; nothing here re-derives them.
++inline constexpr KrtOpId64 opid(std::uint32_t op, std::uint32_t dtype = KRT_DTYPE_BF16)
++{
++    return krt_make_op_id_v2(op, KRT_NS_TWIST, dtype);
++}
++
++// The public op vocabulary is the deployment's own enum class: authors write
++// Op::Linear, never 0x2 or 2. A private opid has no enum entry, so it is passed
++// as the family's own KrtOpId64 constant (families/<f>/<f>_ops.h).
++using Op = KrtOpId;
++
++inline constexpr KrtOpId64 id_of(Op op) noexcept
++{
++    return static_cast<KrtOpId64>(op);
++}
++
++namespace detail {
++
++struct Node {
++    KrtOpId64                  op = 0;  // 0 would be the loader's "unused slot"
++    std::vector<std::uint32_t> words;   // empty -> the node carries no bind line
++    std::string                note;    // author comment, emitted after '#'
++};
++
++struct Template {
++    std::vector<Node> nodes;
++};
++
++inline std::string hex64(std::uint64_t v)
++{
++    static const char* kDigits = "0123456789abcdef";
++    char buf[19];
++    buf[0] = '0';
++    buf[1] = 'x';
++    for (int i = 0; i < 16; ++i) buf[2 + i] = kDigits[(v >> (60 - 4 * i)) & 0xf];
++    buf[18] = '\0';
++    return std::string(buf);
++}
++
++} // namespace detail
++
++class Dag;
++
++// One text graph: `name` + optional `module` + one or more templates.
++class Graph {
++public:
++    Graph(std::string name, std::uint32_t module_domain, std::string module_name,
++          const KrtOpId64* closure, std::size_t closure_count);
++    ~Graph();
++
++    Graph(const Graph&)            = delete;
++    Graph& operator=(const Graph&) = delete;
++
++    // Opens a template. Template 0 is the per-layer chain; a second template is
++    // the epilogue that runs once. A template is a self-contained DAG, so the
++    // cross-template step is not an edge here: the walker's template advance
++    // IS that edge.
++    Dag& template_dag();
++
++    std::string text() const;
++
++    std::size_t   template_count() const { return tpls_.size(); }
++    std::uint32_t node_count() const;
++
++    const std::string& name() const { return name_; }
++
++private:
++    friend class Dag;
++
++    void         require_in_closure(KrtOpId64 op) const;
++    void         require_plane(std::uint32_t p) const;
++    void         require_weight(std::uint32_t w) const;
++
++    std::string                                 name_;
++    std::uint32_t                               module_domain_ = 0;
++    std::string                                 module_name_;
++    std::vector<KrtOpId64>                      closure_;
++    std::vector<std::unique_ptr<detail::Template>> tpls_;
++    std::vector<std::unique_ptr<Dag>>           dags_;
++};
++
++// Author view of one template. Appending is the chain: declaration order is the
++// topology, which is the only way an author should be able to spell a sequence
++// of layer operations.
++class Dag {
++public:
++    Dag(Graph& g, detail::Template& t) : g_(g), t_(t) {}
++
++    // linear: `bind <node> <family> <in> <out> <w>`
++    Dag& linear(KrtOpId64 op, std::uint32_t in_plane, std::uint32_t out_plane,
++                std::uint32_t weight, const std::string& note = {})
++    {
++        return linear_impl(op, in_plane, out_plane, weight, kNoSlot, note);
++    }
++
++    Dag& linear(Op op, std::uint32_t in_plane, std::uint32_t out_plane,
++                std::uint32_t weight, const std::string& note = {})
++    {
++        return linear(id_of(op), in_plane, out_plane, weight, note);
++    }
++
++    // linear with a bias slab: `bind <node> <family> <in> <out> <w> <bias>`
++    Dag& linear_bias(KrtOpId64 op, std::uint32_t in_plane, std::uint32_t out_plane,
++                     std::uint32_t weight, std::uint32_t bias,
++                     const std::string& note = {})
++    {
++        if (bias == kNoSlot)
++            throw std::invalid_argument(g_.name_ + ": linear_bias needs a bias slot");
++        return linear_impl(op, in_plane, out_plane, weight, bias, note);
++    }
++
++    Dag& linear_bias(Op op, std::uint32_t in_plane, std::uint32_t out_plane,
++                     std::uint32_t weight, std::uint32_t bias,
++                     const std::string& note = {})
++    {
++        return linear_bias(id_of(op), in_plane, out_plane, weight, bias, note);
++    }
++
++    // rmsnorm: `bind <node> <family> <in> <w>` (in place)
++    Dag& rmsnorm(KrtOpId64 op, std::uint32_t in_plane, std::uint32_t weight,
++                 const std::string& note = {})
++    {
++        g_.require_in_closure(op);
++        g_.require_plane(in_plane);
++        g_.require_weight(weight);
++        push(op, {family_word(op), in_plane, weight}, note);
++        return *this;
++    }
++
++    Dag& rmsnorm(Op op, std::uint32_t in_plane, std::uint32_t weight,
++                 const std::string& note = {})
++    {
++        return rmsnorm(id_of(op), in_plane, weight, note);
++    }
++
++    // Weight-free op: attention core, kvcache store, a private fused op.
++    Dag& op(KrtOpId64 op, const std::string& note = {})
++    {
++        g_.require_in_closure(op);
++        push(op, {}, note);
++        return *this;
++    }
++
++    Dag& op(Op op, const std::string& note = {}) { return this->op(id_of(op), note); }
++
++private:
++    static constexpr std::uint32_t kNoSlot = 0xffffffffu;
++
++    // Same derivation the loader checks the bind family word against.
++    static std::uint32_t family_word(KrtOpId64 op)
++    {
++        return static_cast<std::uint32_t>(op >> 32);
++    }
++
++    Dag& linear_impl(KrtOpId64 op, std::uint32_t in_plane, std::uint32_t out_plane,
++                     std::uint32_t weight, std::uint32_t bias, const std::string& note)
++    {
++        g_.require_in_closure(op);
++        g_.require_plane(in_plane);
++        g_.require_plane(out_plane);
++        g_.require_weight(weight);
++        std::vector<std::uint32_t> words{family_word(op), in_plane, out_plane, weight};
++        if (bias != kNoSlot) {
++            g_.require_weight(bias);
++            words.push_back(bias);
++        }
++        push(op, std::move(words), note);
++        return *this;
++    }
++
++    void push(KrtOpId64 op, std::vector<std::uint32_t> words, const std::string& note)
++    {
++        if (t_.nodes.size() >= KRT_DAG_MAX_NODES)
++            throw std::invalid_argument(g_.name_ + ": template exceeds KRT_DAG_MAX_NODES (" +
++                                        std::to_string(KRT_DAG_MAX_NODES) + ")");
++        if (words.size() > 16)
++            throw std::invalid_argument(g_.name_ + ": bind record overflows 16 words");
++        detail::Node n;
++        n.op = op;
++        n.words = std::move(words);
++        n.note = note;
++        t_.nodes.push_back(std::move(n));
++    }
++
++    Graph&            g_;
++    detail::Template& t_;
++};
++
++// ── Graph ──────────────────────────────────────────────────────────────
++inline Graph::Graph(std::string name, std::uint32_t module_domain,
++                    std::string module_name, const KrtOpId64* closure,
++                    std::size_t closure_count)
++    : name_(std::move(name)), module_domain_(module_domain),
++      module_name_(std::move(module_name))
++{
++    if (closure == nullptr || closure_count == 0)
++        throw std::invalid_argument("callgraph_dsl: graph '" + name_ +
++                                    "' has an empty op closure");
++    closure_.assign(closure, closure + closure_count);
++}
++
++inline Graph::~Graph() = default;
++
++inline Dag& Graph::template_dag()
++{
++    if (tpls_.size() >= KRT_PROGRAM_MAX_TEMPLATES)
++        throw std::invalid_argument(name_ + ": graph exceeds KRT_PROGRAM_MAX_TEMPLATES (" +
++                                    std::to_string(KRT_PROGRAM_MAX_TEMPLATES) + ")");
++    tpls_.push_back(std::make_unique<detail::Template>());
++    dags_.push_back(std::make_unique<Dag>(*this, *tpls_.back()));
++    return *dags_.back();
++}
++
++inline void Graph::require_in_closure(KrtOpId64 op) const
++{
++    for (const auto c : closure_)
++        if (c == op) return;
++    throw std::invalid_argument(
++        name_ + ": op " + detail::hex64(op) +
++        " is not in this family's closure; a graph may only spend ops the family "
++        "declares (public defaults it references, or private opids it owns)");
++}
++
++inline void Graph::require_plane(std::uint32_t p) const
++{
++    if (p >= kPlaneCount)
++        throw std::invalid_argument(name_ + ": plane slot " + std::to_string(p) +
++                                    " is outside the plane vocabulary");
++}
++
++inline void Graph::require_weight(std::uint32_t w) const
++{
++    if (w >= kWeightCount)
++        throw std::invalid_argument(name_ + ": weight slot " + std::to_string(w) +
++                                    " is outside the weight vocabulary");
++}
++
++inline std::uint32_t Graph::node_count() const
++{
++    std::uint32_t n = 0;
++    for (const auto& t : tpls_) n += static_cast<std::uint32_t>(t->nodes.size());
++    return n;
++}
++
++inline std::string Graph::text() const
++{
++    std::string out;
++    out += "twist-graph v1\n";
++    out += "name " + name_ + "\n";
++    if (module_domain_ != 0) {
++        out += "module " + std::to_string(module_domain_);
++        if (!module_name_.empty()) out += " " + module_name_;
++        out += "\n";
++    }
++
++    std::uint32_t base = 0;   // first node id of the template being emitted
++    for (std::size_t ti = 0; ti < tpls_.size(); ++ti) {
++        const auto& nodes = tpls_[ti]->nodes;
++        if (nodes.empty())
++            throw std::invalid_argument(name_ + ": template " + std::to_string(ti) +
++                                        " is empty; a template is a DAG, not a comment");
++        if (ti > 0) out += "template\n";   // the bare keyword opens the next one
++
++        const std::uint32_t n = static_cast<std::uint32_t>(nodes.size());
++        out += "\nentry " + std::to_string(base) + "\n";
++        out += "exit " + std::to_string(base + n - 1) + "\n";
++
++        for (std::uint32_t i = 0; i < n; ++i) {
++            const std::uint32_t id = base + i;
++            // A chain: every node but the last feeds exactly one edge, and every
++            // node but the first has exactly one producer.
++            const std::uint32_t edge_start = (i + 1 < n) ? i : 0u;
++            const std::uint32_t edge_count = (i + 1 < n) ? 1u : 0u;
++            const std::uint32_t preds      = (i == 0) ? 0u : 1u;
++            out += "node " + std::to_string(id) + " " + detail::hex64(nodes[i].op) +
++                   " 0 " + std::to_string(edge_start) + " " +
++                   std::to_string(edge_count) + " " + std::to_string(preds) + "\n";
++        }
++        for (std::uint32_t i = 0; i < n; ++i) {
++            const auto& nd = nodes[i];
++            if (nd.words.empty()) continue;
++            out += "bind " + std::to_string(base + i);
++            for (const auto w : nd.words) out += " " + std::to_string(w);
++            if (!nd.note.empty()) out += "   # " + nd.note;
++            out += "\n";
++        }
++        for (std::uint32_t i = 0; i + 1 < n; ++i)
++            out += "edge " + std::to_string(base + i) + " " +
++                   std::to_string(base + i + 1) + "\n";
++        out += "topo";
++        for (std::uint32_t i = 0; i < n; ++i) out += " " + std::to_string(base + i);
++        out += "\n";
++
++        base += n;
++    }
++    return out;
++}
++
++} // namespace twist::dense::families::dsl
+diff --git a/devtool/callgraph/CMakeLists.txt b/devtool/callgraph/CMakeLists.txt
+new file mode 100644
+index 0000000..a117e10
+--- /dev/null
++++ b/devtool/callgraph/CMakeLists.txt
+@@ -0,0 +1,35 @@
++# devtool/callgraph — the callgraph DSL generator for dense_llm's text graphs.
++#
++# Standalone:   cmake -S devtool/callgraph -B build/callgraph && cmake --build build/callgraph
++# In-tree:      add_subdirectory(devtool/callgraph)
++#
++# The TU is compiled by nvcc because it includes ops/dense_tensors.cuh (plane and
++# weight slots must have exactly one definition), and that header is a
++# host+device header. Nothing here needs a GPU to run.
++cmake_minimum_required(VERSION 3.20)
++project(twist_callgraph LANGUAGES CXX CUDA)
++
++set(TWIST_ROOT "${CMAKE_CURRENT_SOURCE_DIR}/../..")
++
++add_executable(twist_callgraph_gen
++    dense_graphs.cu
++    ${TWIST_ROOT}/kernel/fiber/graph_loader.cpp)
++
++target_include_directories(twist_callgraph_gen PRIVATE
++    ${TWIST_ROOT}
++    ${TWIST_ROOT}/sdk/include
++    ${TWIST_ROOT}/kernel
++    ${TWIST_ROOT}/deploy_policy/dense_llm)
++
++target_compile_features(twist_callgraph_gen PRIVATE cxx_std_20)
++
++if(MSVC)
++    target_compile_options(twist_callgraph_gen PRIVATE /utf-8 /Zc:preprocessor)
++endif()
++
++# Round-trip gate: regenerate every family chain from the DSL and require it to
++# be token-identical to the committed graphs. Wire it as ctest if this directory
++# is the top-level project.
++add_test(NAME callgraph_round_trip
++         COMMAND twist_callgraph_gen --check ${TWIST_ROOT}/deploy_policy/dense_llm/families)
++add_test(NAME callgraph_selftest COMMAND twist_callgraph_gen --selftest)
+diff --git a/devtool/callgraph/README.md b/devtool/callgraph/README.md
+new file mode 100644
+index 0000000..64eb3ac
+--- /dev/null
++++ b/devtool/callgraph/README.md
+@@ -0,0 +1,23 @@
++# callgraph — 图资产的前端
++
++模型作者不再手写 `graph_prefill.graph` / `graph_decode.graph` 的节点、边、
++topo 与 bind 词序，而是写一条 `chain()`：见 `dense_graphs.cu` 里的
++`build_chain()`。
++
++```sh
++cmake -S devtool/callgraph -B build/callgraph && cmake --build build/callgraph -j
++build/callgraph/twist_callgraph_gen --check deploy_policy/dense_llm/families   # 往返对拍
++build/callgraph/twist_callgraph_gen --selftest                                # 负向量
++build/callgraph/twist_callgraph_gen --out /tmp/graphs                          # 重新生成
++```
++
++`--check` 是验收口径：DSL 生成的 token 流必须与仓库里已提交的图**逐 token 相同**
++（注释与空白由作者自便）。当前覆盖六条链形族（gqa / qk_norm / softcap /
++sliding_window / query_pre_attn_scalar / head_dim_256），12 个图文件。
++
++`gpt_neox` 不在表里：它是并行残差的另一种链（layer_norm + gelu、12 节点），
++是另一张图，不是表里多加一行。
++
++作者**写不出来**的东西（编译期就拒绝，或根本没有语法）：节点 id、
++`edge_start/edge_count/preds`、bind 的 family 词、矩阵面 M/N、闭包外的 op、
++超过两个 template、词表外的 plane/weight 槽号。
+diff --git a/devtool/callgraph/dense_graphs.cu b/devtool/callgraph/dense_graphs.cu
+new file mode 100644
+index 0000000..19361f9
+--- /dev/null
++++ b/devtool/callgraph/dense_graphs.cu
+@@ -0,0 +1,292 @@
++// dense_graphs.cu — the callgraph DSL applied to the six chain-shaped attention
++// families of this deployment.
++//
++// This file is what a model author writes instead of the graph files: one
++// `chain()` function, six rows, and the DSL takes care of ids, edges, topo and
++// bind arity. gpt_neox is NOT here: its chain is a parallel-residual shape with
++// its own op vocabulary (layer_norm / gelu), i.e. a different graph, not a
++// different table row.
++//
++// Usage (devtool, host only):
++//   twist_callgraph_gen --out   <dir>   write <dir>/<family>/graph_{prefill,decode}.graph
++//   twist_callgraph_gen --check <root>  regenerate in memory and compare with the
++//                                       committed graphs under <root>/<family>/graphs
++//   twist_callgraph_gen --selftest      negative vectors (closure / template / slot)
++//
++// Exit code: 0 = all requested checks passed, 1 = something did not.
++
++#include <cstdio>
++#include <cstdlib>
++#include <filesystem>
++#include <fstream>
++#include <sstream>
++#include <stdexcept>
++#include <string>
++#include <vector>
++
++#include "families/callgraph_dsl.h"
++#include "families/gqa/gqa_ops.h"
++#include "families/head_dim_256/head_dim_256_ops.h"
++#include "families/qk_norm/qk_norm_ops.h"
++#include "families/query_pre_attn_scalar/query_pre_attn_scalar_ops.h"
++#include "families/sliding_window/sliding_window_ops.h"
++#include "families/softcap/softcap_ops.h"
++#include "fiber/graph_loader.h"
++
++namespace fs = std::filesystem;
++namespace dsl = twist::dense::families::dsl;
++
++namespace {
++
++struct Family {
++    const char*       name;
++    std::uint32_t     module_domain;   // 0 = public ops only, no `module` line
++    const KrtOpId64*  closure;
++    std::size_t       closure_count;
++    KrtOpId64         rope_op;         // node 2
++    KrtOpId64         attn_op;         // node 4
++    bool              qkv_bias;        // q|k|v bias word on the qkv linear
++};
++
++namespace qk = twist::dense::families::qk_norm;
++namespace sc = twist::dense::families::softcap;
++namespace sw = twist::dense::families::sliding_window;
++namespace qp = twist::dense::families::query_pre_attn_scalar;
++namespace hd = twist::dense::families::head_dim_256;
++namespace gq = twist::dense::families::gqa;
++using Op = dsl::Op;
++
++const Family kFamilies[] = {
++    {"gqa", 0, gq::kGqaOps, gq::kGqaOpCount,
++     dsl::id_of(Op::Rope), dsl::id_of(Op::AttentionCore), true},
++    {"qk_norm", KRT_DEP_DENSE_LLM, qk::kQkNormOps, qk::kQkNormOpCount,
++     qk::kQkNormRopeOp, dsl::id_of(Op::AttentionCore), false},
++    {"softcap", KRT_DEP_DENSE_LLM, sc::kSoftcapOps, sc::kSoftcapOpCount,
++     dsl::id_of(Op::Rope), sc::kSoftcapAttentionOp, true},
++    {"sliding_window", KRT_DEP_DENSE_LLM, sw::kSlidingWindowOps, sw::kSlidingWindowOpCount,
++     dsl::id_of(Op::Rope), sw::kSlidingWindowAttentionOp, true},
++    {"query_pre_attn_scalar", KRT_DEP_DENSE_LLM, qp::kQueryPreAttnScalarOps,
++     qp::kQueryPreAttnScalarOpCount,
++     dsl::id_of(Op::Rope), qp::kQueryPreAttnScalarAttentionOp, true},
++    {"head_dim_256", 0, hd::kHeadDim256Ops, hd::kHeadDim256OpCount,
++     dsl::id_of(Op::Rope), dsl::id_of(Op::AttentionCore), true},
++};
++
++constexpr std::size_t kFamilyCount = sizeof(kFamilies) / sizeof(kFamilies[0]);
++static_assert(kFamilyCount == 6, "the six chain-shaped families, no more, no less");
++
++// The one chain every row above shares. Nothing here is a number: planes and
++// weight slots are vocabulary names, op ids are the closure's own values, and
++// the only branch is the two facts that actually differ between families (which
++// norm+rope op the family spends, and whether the checkpoint carries a q|k|v
++// bias slab).
++std::string build_chain(const Family& f, bool prefill)
++{
++    dsl::Graph g(std::string("dense.") + (prefill ? "prefill" : "decode"),
++                 f.module_domain, f.name, f.closure, f.closure_count);
++
++    // template 0 — the layer chain, repeated num_layers times
++    dsl::Dag& layer = g.template_dag();
++    layer.rmsnorm(Op::FusedAddRmsnorm, dsl::X, dsl::wAttnNorm,
++                  "input norm: x in place via w_attn_norm");
++    if (f.qkv_bias)
++        layer.linear_bias(Op::Linear, dsl::X, dsl::Qkv, dsl::wQkv, dsl::wQkvBias,
++                          "qkv: x -> qkv via w_qkv (+ q|k|v bias)");
++    else
++        layer.linear(Op::Linear, dsl::X, dsl::Qkv, dsl::wQkv,
++                     "qkv: x -> qkv via w_qkv (no bias)");
++    layer.op(f.rope_op, "per-head norm+rope / weight-free rope, in place");
++    layer.op(Op::StoreKvcache, "k/v rows -> flat cache slots");
++    layer.op(f.attn_op, "causal attention over the cache prefix");
++    layer.linear_bias(Op::Linear, dsl::AttnOut, dsl::Proj, dsl::wO, dsl::wOBias,
++                      "o: attn_out -> proj via w_o (+ o bias)");
++    layer.rmsnorm(Op::FusedAddRmsnorm, dsl::Proj, dsl::wPostNorm,
++                  "post norm: proj in place via w_post_norm");
++    layer.linear_bias(Op::Linear, dsl::Proj, dsl::GateUp, dsl::wGateUp, dsl::wGateUpBias,
++                      "gate_up: proj -> gate_up via w_gate_up (+ gate|up bias)");
++    layer.op(Op::SiluAndMul, "SwiGLU: [gate|up] -> act");
++    layer.linear_bias(Op::Linear, dsl::Act, dsl::X, dsl::wDown, dsl::wDownBias,
++                      "down: act -> x via w_down (+ down bias)");
++
++    // template 1 — the epilogue, runs ONCE (count-1 slabs)
++    dsl::Dag& epilogue = g.template_dag();
++    epilogue.rmsnorm(Op::FusedAddRmsnorm, dsl::Proj, dsl::wFinalNorm,
++                     "final norm: x seeded into proj, normed in place");
++    epilogue.linear(Op::Linear, dsl::Proj, dsl::Logits, dsl::wLmHead,
++                    "lm_head: normed -> logits via w_lm_head");
++    return g.text();
++}
++
++const Family& family_named(const std::string& name)
++{
++    for (const auto& f : kFamilies)
++        if (name == f.name) return f;
++    throw std::runtime_error("no such family in the table: " + name);
++}
++
++// Comments and layout are the author's; the token stream is the contract.
++std::string tokens_of(const std::string& text)
++{
++    std::istringstream in(text);
++    std::string line, out;
++    while (std::getline(in, line)) {
++        const auto hash = line.find('#');
++        if (hash != std::string::npos) line.resize(hash);
++        std::istringstream ls(line);
++        std::string w;
++        while (ls >> w) {
++            out += w;
++            out += ' ';
++        }
++    }
++    return out;
++}
++
++std::string read_file(const fs::path& p)
++{
++    std::ifstream in(p, std::ios::binary);
++    if (!in) throw std::runtime_error("cannot read " + p.string());
++    std::ostringstream ss;
++    ss << in.rdbuf();
++    return ss.str();
++}
++
++void write_file(const fs::path& p, const std::string& text)
++{
++    fs::create_directories(p.parent_path());
++    std::ofstream out(p, std::ios::binary);
++    if (!out) throw std::runtime_error("cannot write " + p.string());
++    out << text;
++}
++
++// Parse one text graph against the family closure; returns the loader's reason
++// on failure (empty on success).
++std::string parse_or_reason(const std::string& text, const Family& f)
++{
++    const fs::path tmp = fs::temp_directory_path() /
++                         ("dsl_" + std::string(f.name) + "_" +
++                          std::to_string(std::rand()) + ".graph");
++    write_file(tmp, text);
++    twist::fiber::ParsedGraph g;
++    std::string err;
++    const bool ok = twist::fiber::GraphLoaderParse(tmp.string(), f.closure,
++                                                   f.closure_count, g, err);
++    fs::remove(tmp);
++    return ok ? std::string() : err;
++}
++
++int failures = 0;
++
++void check(bool ok, const std::string& what)
++{
++    if (ok) {
++        std::printf("ok   %s\n", what.c_str());
++    } else {
++        std::printf("FAIL %s\n", what.c_str());
++        ++failures;
++    }
++}
++
++int run_selftest()
++{
++    const Family& f = family_named("qk_norm");
++    const std::string good = build_chain(f, true);
++    check(parse_or_reason(good, f).empty(), "P1 generated prefill parses against the closure");
++
++    // N1: an op the family does not declare (public rope, replaced by qk_norm's
++    // private norm+rope) must be refused at build time, not at load time.
++    bool refused = false;
++    std::string why;
++    try {
++        dsl::Graph g("dense.bad", KRT_DEP_DENSE_LLM, f.name, f.closure, f.closure_count);
++        g.template_dag().op(dsl::id_of(Op::Rope));
++    } catch (const std::exception& e) {
++        refused = true;
++        why = e.what();
++    }
++    check(refused, "N1 an op outside the closure is refused by the builder");
++    check(why.find("closure") != std::string::npos,
++          "N2 the refusal says the op is outside the closure");
++
++    // N3: a plane slot outside the vocabulary.
++    refused = false;
++    try {
++        dsl::Graph g("dense.bad", KRT_DEP_DENSE_LLM, f.name, f.closure, f.closure_count);
++        g.template_dag().linear(Op::Linear, dsl::X, 99u, dsl::wQkv);
++    } catch (const std::exception&) {
++        refused = true;
++    }
++    check(refused, "N3 a plane slot outside the vocabulary is refused");
++
++    // N4: a third template (the loader carries exactly two).
++    refused = false;
++    try {
++        dsl::Graph g("dense.bad", KRT_DEP_DENSE_LLM, f.name, f.closure, f.closure_count);
++        g.template_dag().op(Op::Linear);
++        g.template_dag().op(Op::Linear);
++        g.template_dag().op(Op::Linear);
++    } catch (const std::exception&) {
++        refused = true;
++    }
++    check(refused, "N4 a third template is refused");
++
++    // N5: the emitted text is accepted by the real loader only when it is the
++    // family's own chain — a graph whose private node does not carry the
++    // declared module domain is refused by the loader (not by the builder).
++    check(!parse_or_reason(good, family_named("gqa")).empty(),
++          "N5 the qk_norm chain does not parse against the gqa closure");
++    return failures == 0 ? 0 : 1;
++}
++
++int run_check(const fs::path& root)
++{
++    for (const auto& f : kFamilies) {
++        for (const bool prefill : {true, false}) {
++            const std::string file = prefill ? "graph_prefill.graph" : "graph_decode.graph";
++            const fs::path committed = root / f.name / "graphs" / file;
++            const std::string mine  = build_chain(f, prefill);
++            const std::string reason = parse_or_reason(mine, f);
++            check(reason.empty(), std::string(f.name) + "/" + file + " parses");
++            if (!reason.empty()) std::printf("     %s\n", reason.c_str());
++
++            const std::string theirs = read_file(committed);
++            const bool same = tokens_of(mine) == tokens_of(theirs);
++            check(same, std::string(f.name) + "/" + file +
++                        " token-identical to the committed graph");
++            if (!same) {
++                std::printf("     committed: %s\n", tokens_of(theirs).c_str());
++                std::printf("     generated: %s\n", tokens_of(mine).c_str());
++            }
++        }
++    }
++    return failures == 0 ? 0 : 1;
++}
++
++int run_out(const fs::path& root)
++{
++    for (const auto& f : kFamilies) {
++        for (const bool prefill : {true, false}) {
++            const fs::path p = root / f.name /
++                               (prefill ? "graph_prefill.graph" : "graph_decode.graph");
++            write_file(p, build_chain(f, prefill));
++            std::printf("wrote %s\n", p.string().c_str());
++        }
++    }
++    return 0;
++}
++
++} // namespace
++
++int main(int argc, char** argv)
++{
++    try {
++        if (argc >= 3 && std::string(argv[1]) == "--out")   return run_out(argv[2]);
++        if (argc >= 3 && std::string(argv[1]) == "--check") return run_check(argv[2]);
++        if (argc >= 2 && std::string(argv[1]) == "--selftest") return run_selftest();
++        std::printf("usage: %s --out <dir> | --check <families root> | --selftest\n", argv[0]);
++        return 2;
++    } catch (const std::exception& e) {
++        std::printf("error: %s\n", e.what());
++        return 1;
++    }
++}
+-- 
+2.34.1
+
