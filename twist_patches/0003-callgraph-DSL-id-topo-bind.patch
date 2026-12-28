@@ -1,7 +1,7 @@
-From dabc43d443f0ee90ec21ae60bc6c58a989ca6415 Mon Sep 17 00:00:00 2001
+From 66d471c53042c1c8dd50817c3e3d21b8511bbf85 Mon Sep 17 00:00:00 2001
 From: pkgen <pkgen@local>
-Date: Tue, 29 Dec 2026 00:14:32 +0800
-Subject: [PATCH 2/2] =?UTF-8?q?callgraph=20DSL=EF=BC=9A=E5=9B=BE=E8=B5=84?=
+Date: Tue, 29 Dec 2026 07:32:20 +0800
+Subject: [PATCH 3/3] =?UTF-8?q?callgraph=20DSL=EF=BC=9A=E5=9B=BE=E8=B5=84?=
  =?UTF-8?q?=E4=BA=A7=E7=9A=84=E5=89=8D=E7=AB=AF=EF=BC=8C=E4=BD=9C=E8=80=85?=
  =?UTF-8?q?=E5=86=99=E9=93=BE=EF=BC=8C=E7=94=9F=E6=88=90=E5=99=A8=E7=AE=97?=
  =?UTF-8?q?=20id/=E8=BE=B9/topo/bind?=
@@ -18,19 +18,20 @@ topo 顺序全是下标级信息，人写必错且错了很安静（load 成功 
   ops/dense_tensors.cuh，op id 别名到 contracts/supported_ops.h，
   private opid 用族自己的常量。编译期拒绝：闭包外的 op、超两个 template、
   超 KRT_DAG_MAX_NODES、词表外的槽号、16 词以上的 bind 记录。
-- devtool/callgraph/dense_graphs.cu：一张六行表（gqa / qk_norm / softcap /
-  sliding_window / query_pre_attn_scalar / head_dim_256）+ 一条 chain()。
-  gpt_neox 是并行残差链，另一张图，不进表。
-- --check 为验收口径：重新生成 12 个图，token 流必须与已提交文件逐 token 相同；
+- devtool/callgraph/dense_graphs.cu：两种链形 + 七行表。
+  residual（gqa / qk_norm / softcap / sliding_window /
+  query_pre_attn_scalar / head_dim_256）与 parallel_residual（gpt_neox：
+  ln1(x)->proj、shard 后的 add3 收尾、dense MLP 走 up/down 而非 gate_up）。
+- --check 为验收口径：重新生成 14 个图，token 流必须与已提交文件逐 token 相同；
   --selftest 给负向量（闭包外 op / 越界槽 / 第三个 template / 跨族闭包）。
 
 不改任何运行时格式：产物仍是 graph_loader 解析的 twist-graph v1 文本。
 ---
  .../dense_llm/families/callgraph_dsl.h        | 374 ++++++++++++++++++
  devtool/callgraph/CMakeLists.txt              |  35 ++
- devtool/callgraph/README.md                   |  23 ++
- devtool/callgraph/dense_graphs.cu             | 292 ++++++++++++++
- 4 files changed, 724 insertions(+)
+ devtool/callgraph/README.md                   |  29 ++
+ devtool/callgraph/dense_graphs.cu             | 346 ++++++++++++++++
+ 4 files changed, 784 insertions(+)
  create mode 100644 deploy_policy/dense_llm/families/callgraph_dsl.h
  create mode 100644 devtool/callgraph/CMakeLists.txt
  create mode 100644 devtool/callgraph/README.md
@@ -459,10 +460,10 @@ index 0000000..a117e10
 +add_test(NAME callgraph_selftest COMMAND twist_callgraph_gen --selftest)
 diff --git a/devtool/callgraph/README.md b/devtool/callgraph/README.md
 new file mode 100644
-index 0000000..64eb3ac
+index 0000000..f7a4d95
 --- /dev/null
 +++ b/devtool/callgraph/README.md
-@@ -0,0 +1,23 @@
+@@ -0,0 +1,29 @@
 +# callgraph — 图资产的前端
 +
 +模型作者不再手写 `graph_prefill.graph` / `graph_decode.graph` 的节点、边、
@@ -477,21 +478,27 @@ index 0000000..64eb3ac
 +```
 +
 +`--check` 是验收口径：DSL 生成的 token 流必须与仓库里已提交的图**逐 token 相同**
-+（注释与空白由作者自便）。当前覆盖六条链形族（gqa / qk_norm / softcap /
-+sliding_window / query_pre_attn_scalar / head_dim_256），12 个图文件。
++（注释与空白由作者自便）。覆盖七族、14 个图文件，两种链形：
 +
-+`gpt_neox` 不在表里：它是并行残差的另一种链（layer_norm + gelu、12 节点），
-+是另一张图，不是表里多加一行。
++| 链形 | 族 | 节点数（层链 + 尾声） |
++|---|---|---|
++| `residual` | gqa / qk_norm / softcap / sliding_window / query_pre_attn_scalar / head_dim_256 | 10 + 2 |
++| `parallel_residual` | gpt_neox | 11 + 2 |
++
++并行残差不是「residual 加个 flag」：ln1(x) 同时喂 attention 与 MLP 两个分支，
++add3 收尾，MLP 是 dense（up/down）而非门控（gate_up），两个 norm 和 gelu、add3
++都**不带 bind 记录**（host plane 没有它们的 descriptor 面，族自己的 command TU
++在 command 期拒绝它们）。要第三种链形就加第三个 builder，不要加开关。
 +
 +作者**写不出来**的东西（编译期就拒绝，或根本没有语法）：节点 id、
 +`edge_start/edge_count/preds`、bind 的 family 词、矩阵面 M/N、闭包外的 op、
 +超过两个 template、词表外的 plane/weight 槽号。
 diff --git a/devtool/callgraph/dense_graphs.cu b/devtool/callgraph/dense_graphs.cu
 new file mode 100644
-index 0000000..19361f9
+index 0000000..b51ea10
 --- /dev/null
 +++ b/devtool/callgraph/dense_graphs.cu
-@@ -0,0 +1,292 @@
+@@ -0,0 +1,346 @@
 +// dense_graphs.cu — the callgraph DSL applied to the six chain-shaped attention
 +// families of this deployment.
 +//
@@ -519,6 +526,7 @@ index 0000000..19361f9
 +#include <vector>
 +
 +#include "families/callgraph_dsl.h"
++#include "families/gpt_neox/gpt_neox_ops.h"
 +#include "families/gqa/gqa_ops.h"
 +#include "families/head_dim_256/head_dim_256_ops.h"
 +#include "families/qk_norm/qk_norm_ops.h"
@@ -532,8 +540,15 @@ index 0000000..19361f9
 +
 +namespace {
 +
++// Two chain shapes, not two spellings of one: the parallel-residual block runs
++// attention and the MLP side by side off the same normed stream and closes with
++// add3, while the residual block feeds each into its own add+norm. A family that
++// wants a third shape adds a third builder, not a flag.
++enum class Shape { residual, parallel_residual };
++
 +struct Family {
 +    const char*       name;
++    Shape             shape;
 +    std::uint32_t     module_domain;   // 0 = public ops only, no `module` line
 +    const KrtOpId64*  closure;
 +    std::size_t       closure_count;
@@ -548,33 +563,39 @@ index 0000000..19361f9
 +namespace qp = twist::dense::families::query_pre_attn_scalar;
 +namespace hd = twist::dense::families::head_dim_256;
 +namespace gq = twist::dense::families::gqa;
++namespace ne = twist::dense::families::gpt_neox;
 +using Op = dsl::Op;
 +
 +const Family kFamilies[] = {
-+    {"gqa", 0, gq::kGqaOps, gq::kGqaOpCount,
++    {"gqa", Shape::residual, 0, gq::kGqaOps, gq::kGqaOpCount,
 +     dsl::id_of(Op::Rope), dsl::id_of(Op::AttentionCore), true},
-+    {"qk_norm", KRT_DEP_DENSE_LLM, qk::kQkNormOps, qk::kQkNormOpCount,
++    {"qk_norm", Shape::residual, KRT_DEP_DENSE_LLM, qk::kQkNormOps, qk::kQkNormOpCount,
 +     qk::kQkNormRopeOp, dsl::id_of(Op::AttentionCore), false},
-+    {"softcap", KRT_DEP_DENSE_LLM, sc::kSoftcapOps, sc::kSoftcapOpCount,
++    {"softcap", Shape::residual, KRT_DEP_DENSE_LLM, sc::kSoftcapOps, sc::kSoftcapOpCount,
 +     dsl::id_of(Op::Rope), sc::kSoftcapAttentionOp, true},
-+    {"sliding_window", KRT_DEP_DENSE_LLM, sw::kSlidingWindowOps, sw::kSlidingWindowOpCount,
++    {"sliding_window", Shape::residual, KRT_DEP_DENSE_LLM, sw::kSlidingWindowOps, sw::kSlidingWindowOpCount,
 +     dsl::id_of(Op::Rope), sw::kSlidingWindowAttentionOp, true},
-+    {"query_pre_attn_scalar", KRT_DEP_DENSE_LLM, qp::kQueryPreAttnScalarOps,
++    {"query_pre_attn_scalar", Shape::residual, KRT_DEP_DENSE_LLM, qp::kQueryPreAttnScalarOps,
 +     qp::kQueryPreAttnScalarOpCount,
 +     dsl::id_of(Op::Rope), qp::kQueryPreAttnScalarAttentionOp, true},
-+    {"head_dim_256", 0, hd::kHeadDim256Ops, hd::kHeadDim256OpCount,
++    {"head_dim_256", Shape::residual, 0, hd::kHeadDim256Ops, hd::kHeadDim256OpCount,
++     dsl::id_of(Op::Rope), dsl::id_of(Op::AttentionCore), true},
++    // Parallel residual: pre-LN into BOTH branches, add3 closes the block, and the
++    // MLP is dense (up/down) rather than gated. Nothing private: the four
++    // attention-path families are public, so is layernorm/gelu_unary/add3.
++    {"gpt_neox", Shape::parallel_residual, 0, ne::kGptNeoxOps, ne::kGptNeoxOpCount,
 +     dsl::id_of(Op::Rope), dsl::id_of(Op::AttentionCore), true},
 +};
 +
 +constexpr std::size_t kFamilyCount = sizeof(kFamilies) / sizeof(kFamilies[0]);
-+static_assert(kFamilyCount == 6, "the six chain-shaped families, no more, no less");
++static_assert(kFamilyCount == 7, "the seven chain-shaped families, no more, no less");
 +
 +// The one chain every row above shares. Nothing here is a number: planes and
 +// weight slots are vocabulary names, op ids are the closure's own values, and
 +// the only branch is the two facts that actually differ between families (which
 +// norm+rope op the family spends, and whether the checkpoint carries a q|k|v
 +// bias slab).
-+std::string build_chain(const Family& f, bool prefill)
++std::string build_residual_chain(const Family& f, bool prefill)
 +{
 +    dsl::Graph g(std::string("dense.") + (prefill ? "prefill" : "decode"),
 +                 f.module_domain, f.name, f.closure, f.closure_count);
@@ -609,6 +630,46 @@ index 0000000..19361f9
 +    epilogue.linear(Op::Linear, dsl::Proj, dsl::Logits, dsl::wLmHead,
 +                    "lm_head: normed -> logits via w_lm_head");
 +    return g.text();
++}
++
++// The parallel-residual chain (gpt_neox). Same node count as the residual chain
++// plus the add3 cap: ln1 -> qkv -> rope -> kvcache -> attention -> o -> ln2 ->
++// up -> gelu -> down -> add3. The two norms carry no bind record — the plane has
++// no descriptor face for layernorm(25), gelu_unary(43) or add3(14), and the
++// family's command TU refuses them at command time instead of guessing.
++std::string build_parallel_chain(const Family& f, bool prefill)
++{
++    dsl::Graph g(std::string("dense.") + (prefill ? "prefill" : "decode"),
++                 f.module_domain, f.name, f.closure, f.closure_count);
++
++    dsl::Dag& layer = g.template_dag();
++    layer.op(ne::kGptNeoxLayerNormOp, "ln1: x -> proj");
++    layer.linear_bias(Op::Linear, dsl::Proj, dsl::Qkv, dsl::wQkv, dsl::wQkvBias,
++                      "qkv: ln1(x)->proj -> qkv via w_qkv (+ q|k|v bias)");
++    layer.op(Op::Rope, "partial-rotary NEOX half-split, in place");
++    layer.op(Op::StoreKvcache, "k/v rows -> flat cache slots");
++    layer.op(Op::AttentionCore, "causal attention over the cache prefix");
++    layer.linear_bias(Op::Linear, dsl::AttnOut, dsl::Proj, dsl::wO, dsl::wOBias,
++                      "o: attn_out -> proj via w_o (+ o bias)");
++    layer.op(ne::kGptNeoxLayerNormOp, "ln2: x -> act");
++    layer.linear(Op::Linear, dsl::Act, dsl::GateUp, dsl::wUp,
++                 "up: ln2(x)->act -> gate_up via w_up (dense MLP, no bias)");
++    layer.op(ne::kGptNeoxGeluOp, "gelu_unary: gate_up in place");
++    layer.linear(Op::Linear, dsl::GateUp, dsl::Act, dsl::wDown,
++                 "down: gate_up -> act via w_down (no bias)");
++    layer.op(ne::kGptNeoxAdd3Op, "add3: x + attention + mlp -> x");
++
++    dsl::Dag& epilogue = g.template_dag();
++    epilogue.op(ne::kGptNeoxLayerNormOp, "final layernorm: x -> proj");
++    epilogue.linear(Op::Linear, dsl::Proj, dsl::Logits, dsl::wLmHead,
++                    "lm_head: proj -> logits via w_lm_head");
++    return g.text();
++}
++
++std::string build_chain(const Family& f, bool prefill)
++{
++    return f.shape == Shape::parallel_residual ? build_parallel_chain(f, prefill)
++                                               : build_residual_chain(f, prefill);
 +}
 +
 +const Family& family_named(const std::string& name)

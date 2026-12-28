@@ -1,0 +1,22 @@
+# 本机实测（Ubuntu 22.04 / 无 GPU / nvcc 12.9.86 + pip CUDA 头）
+# 判据：把三个补丁 am 到 pristine 27a70e0 的 worktree，再从零编译并跑。
+
+tree = twist 27a70e0 + 0001 + 0002 + 0003
+
+1) seat 向量（tests/cpp/policy_seat.cpp，nvcc 实编实跑，不带任何 -D shim）
+   ok  gqa seat 0 accepts head_dim 128
+   ok  gqa seat 0 accepts head_dim 256
+   ok  head_dim_256 accepts 256
+   ok  head_dim_256 refuses 128
+   ok  refusal names both head_dim values
+   -> 5/5，exit 0
+   注：未合 0002 时这条 TU 编译不过（KRT_OP_GELU_UNARY 未定义），0002 即修此断点。
+
+2) DSL 往返（devtool/callgraph/dense_graphs.cu --check deploy_policy/dense_llm/families）
+   28/28 ok = 七族 × {prefill,decode} × {解析通过, 逐 token 相同}
+   gqa / qk_norm / softcap / sliding_window / query_pre_attn_scalar /
+   head_dim_256 / gpt_neox
+
+3) DSL 负向量（--selftest）
+   6/6 ok = 闭包外 op 被拒 + 拒绝消息点名闭包 + 越界 plane 槽 +
+             第三个 template + 跨族闭包不解析

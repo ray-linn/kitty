@@ -1,0 +1,57 @@
+From 1b764064f2d9c2b0ce7bffef3ea77444852306b3 Mon Sep 17 00:00:00 2001
+From: pkgen <pkgen@local>
+Date: Tue, 29 Dec 2026 07:32:13 +0800
+Subject: [PATCH 2/3] =?UTF-8?q?kruntime:=20=E7=BB=99=20gelu=5Funary=20?=
+ =?UTF-8?q?=E5=8F=91=E5=8F=B7=2043=20=E2=80=94=E2=80=94=20gpt=5Fneox=20?=
+ =?UTF-8?q?=E9=97=AD=E5=8C=85=E6=97=A9=E5=B0=B1=E6=8C=89=E8=BF=99=E4=B8=AA?=
+ =?UTF-8?q?=E5=8F=B7=E9=92=89=E4=BA=86=E5=9F=BA=E7=BA=BF?=
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+families/gpt_neox/gpt_neox_ops.h 里 kGptNeoxGeluOp 用 KRT_OP_GELU_UNARY 造 opid，
+并且 static_assert 钉了 43；但公共注册表里没有这个号。结果是「闭包引用了一个
+不存在的枚举」：凡 include 到 families/family_policies.h 的 TU（包括
+client/dense_model_source.h）都编译不过，gpt_neox 这一族今天根本进不了编译。
+
+按本文件既有的发号纪律（append 到表尾、配一条基线 static_assert）补上 43。
+号先于实现是既有先例：add_bias(41)、argmax_rows(42) 都是先发号、面部随后收编；
+dense host plane 对这个 op 仍然按「无 descriptor 面」在 command 期拒绝，不静默。
+---
+ sdk/include/kruntime/krt_op_registry.h | 13 +++++++++++++
+ 1 file changed, 13 insertions(+)
+
+diff --git a/sdk/include/kruntime/krt_op_registry.h b/sdk/include/kruntime/krt_op_registry.h
+index 677ee65..559af4d 100644
+--- a/sdk/include/kruntime/krt_op_registry.h
++++ b/sdk/include/kruntime/krt_op_registry.h
+@@ -228,6 +228,16 @@ enum KrtOpSemantic : uint32_t {
+     // （NaN 不胜、-0.0 排在 +0.0 之下）。
+     KRT_OP_ARGMAX_ROWS,             // 42: 逐行 bf16 argmax -> packed 候选字
+ 
++    // ── append（2026-12-29）：并行残差块的 unary GeLU ──
++    // 号先于实现：families/gpt_neox 的图里 gelu_unary 已经是一个真节点（并行
++    // 残差块 leftover 的激活），而它的闭包头早已按 43 钉了基线，公共域却没有
++    // 这个号 —— 于是「闭包引用了一个不存在的号」，任何 include 到族聚合头的
++    // TU 都编译不过（families/family_policies.h -> dense_model_source.h）。
++    // 依 T1.b 的先例（add_bias 41、argmax_rows 42）：号锚家族身份，首次成为
++    // SdkInvocation 消费方即发号；此处是「先有号、后有面」，dense host plane
++    // 对该 op 仍然按「无 descriptor 面」在 command 期拒绝，不静默。
++    KRT_OP_GELU_UNARY,              // 43: out = gelu(x)（erf-exact unary）
++
+     // 未来 Ex append 到此
+ };
+ 
+@@ -289,6 +299,9 @@ static_assert(KRT_OP_ADD_BIAS                  == 41, "opid baseline drift");
+ // append（2026-12-03）：dense 答案路径的逐行 argmax。
+ static_assert(KRT_OP_ARGMAX_ROWS               == 42, "opid baseline drift");
+ 
++// append（2026-12-29）：并行残差块的 unary GeLU（gpt_neox 闭包已按 43 钉基线）。
++static_assert(KRT_OP_GELU_UNARY                == 43, "opid baseline drift");
++
+ // 公有域不得溢出到私有域：号表再长也要落在 24 位槽内。表尾与表头都查
+ //（尾号随 append 前进——改表尾时同步这里）。
+ static_assert(KRT_OP_ROPE <= krt_OpSlotMask,
+-- 
+2.34.1
+
