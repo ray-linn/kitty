@@ -152,3 +152,22 @@ krt_op_registry.h 里按「尾号 append」发完：44..78 连续，35 个。
   · pkgen/validate.py 的 gate 编译补 -I <twist>/deploy_policy/dense_llm
   · 两处 provisional_header 只补 twist 还没有的名字（否则合并后
     "redeclared as different kind of entity"）
+
+=== 0008 callgraph-model-family-registry-and-pending-state ===
+base: a6cc942 (model-families, 0007 landed)
+branch: model-families -> efe6a49 (pushed origin/model-families)
+files: devtool/callgraph/{callgraph_families.h,callgraph_io.h,callgraph_gen_main.cpp,
+       model_family_graphs.cpp} (new), devtool/callgraph/{dense_graphs.cu,CMakeLists.txt,
+       README.md} (modified)
+why: 0007 landed three model-owned deployments but the DSL generator still only knew
+     dense_llm's seven families - the authors had no entry point, and "topology not
+     written" had no way to be said except by absence.
+judged (host-only, no GPU):
+  --check dense_llm+protein_fold+vit+deepseek_mla : 28 ok / 0 FAIL / 3 SKIP,
+        check: 14 authored graph(s) judged, 3 famil(ies) pending
+  --selftest                                     : 13 ok (incl. 3 registry invariants)
+  --check ... --require-authored                 : exit 1, "3 pending count as failures"
+  --out /tmp/regen2                              : 14 graphs written, pending three skipped
+  dense_graphs.cu (nvcc) / model_family_graphs.cpp / callgraph_gen_main.cpp (g++)
+                                                   : all three TUs compile, link host-only
+not judged: ctest wiring (whole-repo cmake needs >=3.24, this box has 3.22); no GPU run.

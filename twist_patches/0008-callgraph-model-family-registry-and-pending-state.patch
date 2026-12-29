@@ -1,0 +1,823 @@
+From efe6a4979f616affdbfb62994feeda81f0fb24ce Mon Sep 17 00:00:00 2001
+From: Ray Lin <ray-linn@users.noreply.github.com>
+Date: Tue, 29 Dec 2026 13:02:40 +0800
+Subject: [PATCH] callgraph: register model-owned families and add the pending
+ state
+
+The generator only knew dense_llm's seven chain-shaped families, so the three
+model-owned deployments landed in 0007 had no DSL entry at all: no place for an
+author to write topology, and no way to say "not written yet" as anything other
+than absent.
+
+Split the family table into a deployment-agnostic registry (FamilySpec +
+register_family, three invariants) and two contributors: dense_graphs.cu keeps its
+seven rows as authored, model_family_graphs.cpp registers esmfold/vit/mla as
+pending with build=nullptr and an empty param table. Each row now lends its
+deployment's KrtParamTable, because a graph that declares params cannot be parsed
+against nothing.
+
+The driver reports three states instead of two: ok / FAIL / SKIP, plus
+'check: N authored graph(s) judged, M famil(ies) pending'. --require-authored
+promotes every SKIP to failure, which is the release gate; it is deliberately not
+registered in ctest while the three topologies are unwritten.
+
+Verified host-only: --check over four deployments 28/28 token-identical, selftest
+13/13, --require-authored exits 1 with 3 pending, --out writes 14 graphs and
+skips the pending three.
+---
+ devtool/callgraph/CMakeLists.txt          |  24 ++-
+ devtool/callgraph/README.md               |  51 ++++++
+ devtool/callgraph/callgraph_families.h    |  87 +++++++++
+ devtool/callgraph/callgraph_gen_main.cpp  | 212 ++++++++++++++++++++++
+ devtool/callgraph/callgraph_io.h          |  77 ++++++++
+ devtool/callgraph/dense_graphs.cu         | 141 ++++----------
+ devtool/callgraph/model_family_graphs.cpp |  81 +++++++++
+ 7 files changed, 563 insertions(+), 110 deletions(-)
+ create mode 100644 devtool/callgraph/callgraph_families.h
+ create mode 100644 devtool/callgraph/callgraph_gen_main.cpp
+ create mode 100644 devtool/callgraph/callgraph_io.h
+ create mode 100644 devtool/callgraph/model_family_graphs.cpp
+
+diff --git a/devtool/callgraph/CMakeLists.txt b/devtool/callgraph/CMakeLists.txt
+index fd283ba..2a40139 100644
+--- a/devtool/callgraph/CMakeLists.txt
++++ b/devtool/callgraph/CMakeLists.txt
+@@ -17,15 +17,23 @@ endif()
+ 
+ set(TWIST_ROOT "${CMAKE_CURRENT_SOURCE_DIR}/../..")
+ 
++# Two contributions to one table: dense_graphs.cu is the seven chain-shaped
++# families (nvcc, because the DSL pulls in a host+device header), and
++# model_family_graphs.cpp registers the three model-owned deployments — plain C++
++# on purpose, so a model author can write topology without a CUDA toolchain.
+ add_executable(twist_callgraph_gen
+     dense_graphs.cu
++    model_family_graphs.cpp
++    callgraph_gen_main.cpp
+     ${TWIST_ROOT}/kernel/fiber/graph_loader.cpp)
+ 
+ target_include_directories(twist_callgraph_gen PRIVATE
+     ${TWIST_ROOT}
+     ${TWIST_ROOT}/sdk/include
+     ${TWIST_ROOT}/kernel
+-    ${TWIST_ROOT}/deploy_policy/dense_llm)
++    ${TWIST_ROOT}/deploy_policy/dense_llm
++    ${TWIST_ROOT}/deploy_policy
++    ${CMAKE_CURRENT_SOURCE_DIR})
+ 
+ target_compile_features(twist_callgraph_gen PRIVATE cxx_std_20)
+ 
+@@ -39,3 +47,17 @@ endif()
+ add_test(NAME callgraph_round_trip
+          COMMAND twist_callgraph_gen --check ${TWIST_ROOT}/deploy_policy/dense_llm/families)
+ add_test(NAME callgraph_selftest COMMAND twist_callgraph_gen --selftest)
++
++# Every deployment's families root, in one pass: dense_llm's seven are judged
++# token-identical, the three model-owned ones report SKIP (topology unwritten).
++add_test(NAME callgraph_all_deployments
++         COMMAND twist_callgraph_gen --check
++                 ${TWIST_ROOT}/deploy_policy/dense_llm/families
++                 ${TWIST_ROOT}/deploy_policy/protein_fold/families
++                 ${TWIST_ROOT}/deploy_policy/vit/families
++                 ${TWIST_ROOT}/deploy_policy/deepseek_mla/families)
++
++# The same pass with pending promoted to failure. Not registered: it is the gate a
++# release runs once the three authors have written their graphs, and it is red by
++# design until then. Kept in the file so the switch is discoverable.
++#   twist_callgraph_gen --check <roots...> --require-authored
+diff --git a/devtool/callgraph/README.md b/devtool/callgraph/README.md
+index 19f099f..244d21d 100644
+--- a/devtool/callgraph/README.md
++++ b/devtool/callgraph/README.md
+@@ -41,3 +41,54 @@ config → facts → DenseGeom 解一次。
+   没有参数表的加载路径、写成数字（`:24`）、同节点重复，四种一律拒。
+ - 生成期（`--selftest` 的 N6/P6）：同节点重复名字由 DSL 拒绝；发射出来的文本里
+   只有名字，没有任何数值伴随。
++
++## 模型自有族（protein_fold / vit / deepseek_mla）：三态，不是两态
++
++dense_llm 的七族是「已写」，三个模型自有部署的族是「**还没写**」——这两件事
++在验收上完全不同。`--check` 因此给三种输出：
++
++| 输出 | 含义 | 计入失败？ |
++|---|---|---|
++| `ok` | 图存在且与 DSL token 相同 | 否 |
++| `FAIL` | 图存在但解析不过 / 与 DSL 不一致 | 是 |
++| `SKIP` | 该族 `state == pending`，仓库里没有已提交图 | 否（`--require-authored` 下是） |
++
++末尾一行 `check: N authored graph(s) judged, M famil(ies) pending` 就是这条口径：
++"N 个被判定，M 个还没东西可判"。`--require-authored` 把每个 SKIP 转成失败——
++发布闸用它，因为它不允许"没有可验的东西"读成绿。
++
++族表分两处注册，一个族一行：
++
++- `dense_graphs.cu` → `register_dense_llm_families()`：七族全 `authored`，
++  自带 `params::table()`（dense_llm 是这张事实表的部署主）。
++- `model_family_graphs.cpp` → `register_model_families()`：三族 `pending`，
++  `build = nullptr`，`params{}` 空（各自的 config 事实表还没建）。
++
++### 作者要做的两步
++
++第一步，把 `build` 填上（`model_family_graphs.cpp` 里那行 `nullptr`）：
++
++```cpp
++std::string build_esmfold(const twist::callgraph::FamilySpec& f, bool prefill)
++{
++    dsl::Graph g("protein_fold." + std::string(prefill ? "prefill" : "decode"),
++                 f.module_domain, f.name, f.closure, f.closure_count,
++                 f.params);                    // 族的表，不猜 dense_llm 的
++    dsl::Dag& d = g.template_dag();
++    // ... 按 <dep>/families/<fam>/graphs/SEGMENTATION.md 的分段写节点 ...
++    return std::move(g).str();
++}
++```
++
++第二步，把那一行的 `state` 从 `pending` 翻成 `authored`。两件事必须同时发生：
++`register_family()` 会拒「authored 但没 builder」和「pending 却有 builder」。
++
++然后生成并落盘（`--out` 只写 `authored` 族，pending 族连目录都不建）：
++
++```sh
++twist_callgraph_gen --out deploy_policy/protein_fold/families
++twist_callgraph_gen --check deploy_policy/protein_fold/families   # 往返对拍
++```
++
++私有 op 走 `f.closure`（闭包由 `pkgen` 从 `qualified.yaml` 生成，作者不手数）；
++公共 op 直接用 `KRT_OP_*`。闭包外的 op 在 `Dag::op()` 就抛。
+diff --git a/devtool/callgraph/callgraph_families.h b/devtool/callgraph/callgraph_families.h
+new file mode 100644
+index 0000000..62a9dd9
+--- /dev/null
++++ b/devtool/callgraph/callgraph_families.h
+@@ -0,0 +1,87 @@
++// callgraph_families.h — the family table the DSL generator walks.
++//
++// The table used to be one hardcoded array inside dense_graphs.cu, which meant
++// the generator was "the dense_llm generator" no matter how many deployments
++// the tree held. Every deployment now contributes its own rows, and a row may
++// be in one of two states:
++//
++//   authored — a builder function exists. --check regenerates the chain and
++//              compares it token-by-token with the committed graph.
++//   pending  — the family has a closure and a segmentation note but nobody has
++//              written its topology yet. This is a THIRD state on purpose: it
++//              must not read as "passed" (an empty set trivially passes) and it
++//              must not read as "failed" either (nothing is wrong yet, the graph
++//              simply does not exist). --require-authored turns pending into
++//              failure for whoever is packaging a release.
++//
++// Plain header on purpose: no DSL, no CUDA. The builders live in the .cu/.cpp
++// TUs that own them; this file only needs op ids.
++#pragma once
++
++#include <cstddef>
++#include <cstring>
++#include <stdexcept>
++#include <string>
++#include <vector>
++
++#include <kruntime/krt_op_id64.h>
++
++#include "fiber/graph_loader.h"   // fiber::KrtParamTable
++
++namespace twist::callgraph {
++
++struct FamilySpec;
++
++// Builds the graph text for one family. Implementations live next to the family
++// they describe; the generator never synthesizes a chain of its own.
++using BuildFn = std::string (*)(const FamilySpec&, bool prefill);
++
++enum class AuthorState {
++    authored,   // a builder exists and its output is judged
++    pending,    // closure yes, topology no — reported, never counted as a pass
++};
++
++struct FamilySpec {
++    const char*       name;
++    std::uint32_t     deployment_id;   // KRT_DEP_*
++    std::uint32_t     module_domain;   // 0 = public ops only, no `module` line
++    const KrtOpId64*  closure;
++    std::size_t       closure_count;
++    BuildFn           build;           // null iff state == pending
++    AuthorState       state;
++    const char*       note;            // where the author writes the topology
++    // The deployment's fact vocabulary, or an empty table. A graph whose nodes
++    // declare params cannot be parsed against nothing — the loader refuses it by
++    // name — so the row that owns the deployment has to lend its table here.
++    fiber::KrtParamTable params{};
++};
++
++inline std::vector<FamilySpec>& family_table()
++{
++    static std::vector<FamilySpec> rows;
++    return rows;
++}
++
++inline void register_family(const FamilySpec& spec)
++{
++    if (spec.name == nullptr || spec.closure == nullptr || spec.closure_count == 0)
++        throw std::runtime_error("callgraph: a family row needs a name and a non-empty closure");
++    if ((spec.state == AuthorState::authored) != (spec.build != nullptr))
++        throw std::runtime_error(std::string("callgraph: ") + spec.name +
++                                 " declares a state its builder contradicts");
++    for (const FamilySpec& have : family_table())
++        if (std::strcmp(have.name, spec.name) == 0)
++            throw std::runtime_error(std::string("callgraph: two rows named ") + spec.name);
++    family_table().push_back(spec);
++}
++
++// Each deployment registers itself from its own TU; the generator calls both and
++// knows nothing about either.
++void register_dense_llm_families();
++void register_model_families();
++
++// Negative vectors for the dense chain shapes (closure / template / slot / param
++// grammar). Kept next to the builders it exercises.
++int dense_llm_selftest();
++
++} // namespace twist::callgraph
+diff --git a/devtool/callgraph/callgraph_gen_main.cpp b/devtool/callgraph/callgraph_gen_main.cpp
+new file mode 100644
+index 0000000..0db5437
+--- /dev/null
++++ b/devtool/callgraph/callgraph_gen_main.cpp
+@@ -0,0 +1,212 @@
++// callgraph_gen_main.cpp — the generator's driver, deployment-agnostic.
++//
++//   twist_callgraph_gen --out   <dir>        write <dir>/<family>/graph_{prefill,decode}.graph
++//   twist_callgraph_gen --check <root> [...]  regenerate in memory and compare with
++//                                             <root>/<family>/graphs/graph_*.graph
++//   twist_callgraph_gen --selftest            negative vectors + the pending path
++//   twist_callgraph_gen --list                who is authored, who is pending
++//
++// Three states, because two would lie:
++//   authored + identical        ok      (a pass)
++//   authored + different/refused FAIL    (a real failure)
++//   pending                     SKIP    (nothing to judge — NOT a pass)
++//
++// Exit code: 0 = no failures, 1 = a failure, 2 = usage. `--require-authored` turns
++// every SKIP into a failure; that is the flag a release gate passes, because
++// "nothing to check" must not be able to read as green.
++
++#include <cstdio>
++#include <filesystem>
++#include <string>
++#include <vector>
++
++#include <kruntime/krt_op_registry.h>
++
++#include "callgraph_families.h"
++#include "callgraph_io.h"
++
++namespace fs = std::filesystem;
++using twist::callgraph::AuthorState;
++using twist::callgraph::FamilySpec;
++
++namespace {
++
++int failures = 0;
++int pending = 0;
++
++void check(bool ok, const std::string& what)
++{
++    if (ok) {
++        std::printf("ok   %s\n", what.c_str());
++    } else {
++        std::printf("FAIL %s\n", what.c_str());
++        ++failures;
++    }
++}
++
++void skip(const FamilySpec& f)
++{
++    std::printf("SKIP %s: no author graph yet (%s) — closure of %zu, topology unset\n",
++                f.name, f.note, f.closure_count);
++    ++pending;
++}
++
++int run_check(const std::vector<fs::path>& roots, bool require_authored)
++{
++    int authored = 0;
++    for (const FamilySpec& f : twist::callgraph::family_table()) {
++        if (f.state == AuthorState::pending) {
++            skip(f);
++            continue;
++        }
++        for (const fs::path& root : roots) {
++            const fs::path committed = root / f.name / "graphs";
++            if (!fs::exists(committed)) continue;   // this root does not host that family
++            for (const bool prefill : {true, false}) {
++                const std::string file = prefill ? "graph_prefill.graph" : "graph_decode.graph";
++                std::string mine;
++                try {
++                    mine = f.build(f, prefill);
++                } catch (const std::exception& e) {
++                    check(false, std::string(f.name) + "/" + file + " builds (" + e.what() + ")");
++                    continue;
++                }
++                // The row's own vocabulary: dense_llm's families declare facts
++                // against dense_llm's table. Passing an empty one would refuse
++                // every declared fact with "no param table", which is correct but
++                // useless here.
++                const std::string reason = twist::callgraph::parse_or_reason(
++                    mine, f.name, f.closure, f.closure_count, f.params);
++                check(reason.empty(), std::string(f.name) + "/" + file + " parses");
++                if (!reason.empty()) {
++                    std::printf("     %s\n", reason.c_str());
++                    continue;
++                }
++                const std::string theirs = twist::callgraph::read_file(committed / file);
++                const bool same = twist::callgraph::tokens_of(mine) ==
++                                  twist::callgraph::tokens_of(theirs);
++                check(same, std::string(f.name) + "/" + file +
++                            " token-identical to the committed graph");
++                if (!same) {
++                    std::printf("     committed: %s\n",
++                                twist::callgraph::tokens_of(theirs).c_str());
++                    std::printf("     generated: %s\n",
++                                twist::callgraph::tokens_of(mine).c_str());
++                }
++                ++authored;
++            }
++        }
++    }
++    std::printf("check: %d authored graph(s) judged, %d famil(ies) pending\n",
++                authored, pending);
++    if (require_authored && pending > 0) {
++        std::printf("--require-authored: %d pending famil(ies) count as failures here\n",
++                    pending);
++        ++failures;
++    }
++    return failures == 0 ? 0 : 1;
++}
++
++int run_out(const fs::path& dir)
++{
++    int written = 0;
++    for (const FamilySpec& f : twist::callgraph::family_table()) {
++        if (f.state == AuthorState::pending) {
++            skip(f);
++            continue;
++        }
++        for (const bool prefill : {true, false}) {
++            const fs::path p = dir / f.name /
++                               (prefill ? "graph_prefill.graph" : "graph_decode.graph");
++            twist::callgraph::write_file(p, f.build(f, prefill));
++            std::printf("wrote %s\n", p.string().c_str());
++            ++written;
++        }
++    }
++    std::printf("out: %d graph(s) written, %d famil(ies) pending\n", written, pending);
++    return 0;
++}
++
++int run_selftest()
++{
++    // The dense chain shapes bring their own negative vectors.
++    failures += twist::callgraph::dense_llm_selftest();
++
++    // P-reg: the registry's own contract — a row cannot claim a state its builder
++    // contradicts, and two rows cannot share a name. A one-element stand-in closure
++    // keeps this test independent of any deployment's family headers.
++    const KrtOpId64 one[] = {static_cast<KrtOpId64>(KRT_OP_LINEAR)};
++    bool refused = false;
++    try {
++        twist::callgraph::register_family({"no_builder", KRT_DEP_DENSE_LLM, 0, one, 1,
++                                           nullptr, AuthorState::authored, "selftest"});
++    } catch (const std::exception&) {
++        refused = true;
++    }
++    check(refused, "P-reg an authored row without a builder is refused");
++
++    refused = false;
++    try {
++        // "gqa" is already registered by dense_graphs.cu, which main() loaded first.
++        twist::callgraph::register_family({"gqa", KRT_DEP_DENSE_LLM, 0, one, 1,
++                                           nullptr, AuthorState::pending, "selftest"});
++    } catch (const std::exception&) {
++        refused = true;
++    }
++    check(refused, "P-reg a second row with an existing family name is refused");
++
++    // P-pending: a pending family is reported, and is NOT counted as a pass. This
++    // is the negative of "an empty set trivially passes": if pending silently
++    // vanished, a release gate over three unwritten families would go green.
++    const FamilySpec* pend = nullptr;
++    for (const FamilySpec& f : twist::callgraph::family_table())
++        if (f.state == AuthorState::pending) { pend = &f; break; }
++    check(pend != nullptr, "P-pending the table carries at least one pending family");
++    if (pend != nullptr) {
++        pending = 0;
++        skip(*pend);
++        check(pending == 1, "P-pending a pending family increments the pending count");
++    }
++    return failures == 0 ? 0 : 1;
++}
++
++int run_list()
++{
++    for (const FamilySpec& f : twist::callgraph::family_table()) {
++        std::printf("%-24s %-8s dep=%-2u closure=%-3zu %s\n", f.name,
++                    f.state == AuthorState::authored ? "authored" : "pending",
++                    f.deployment_id, f.closure_count, f.note);
++    }
++    return 0;
++}
++
++} // namespace
++
++int main(int argc, char** argv)
++{
++    try {
++        twist::callgraph::register_dense_llm_families();
++        twist::callgraph::register_model_families();
++
++        std::vector<std::string> args(argv + 1, argv + argc);
++        bool require_authored = false;
++        std::vector<std::string> rest;
++        for (const std::string& a : args) {
++            if (a == "--require-authored") require_authored = true;
++            else rest.push_back(a);
++        }
++        if (rest.size() == 2 && rest[0] == "--out")   return run_out(rest[1]);
++        if (rest.size() >= 2 && rest[0] == "--check") {
++            std::vector<fs::path> roots(rest.begin() + 1, rest.end());
++            return run_check(roots, require_authored);
++        }
++        if (rest.size() == 1 && rest[0] == "--selftest") return run_selftest();
++        if (rest.size() == 1 && rest[0] == "--list")     return run_list();
++        std::printf("usage: %s --out <dir> | --check <root> [<root>...] [--require-authored] | "
++                    "--selftest | --list\n", argv[0]);
++        return 2;
++    } catch (const std::exception& e) {
++        std::printf("error: %s\n", e.what());
++        return 1;
++    }
++}
+diff --git a/devtool/callgraph/callgraph_io.h b/devtool/callgraph/callgraph_io.h
+new file mode 100644
+index 0000000..043f364
+--- /dev/null
++++ b/devtool/callgraph/callgraph_io.h
+@@ -0,0 +1,77 @@
++// callgraph_io.h — the four utilities both the builders' TU and the generator's
++// main TU need: read/write a file, turn a graph into its token contract, and ask
++// the real loader whether a text graph parses under a closure.
++//
++// Header-inline so neither TU owns the other. Nothing here touches CUDA, and
++// nothing here decides anything: parse_or_reason is the production loader
++// signature, including the deployment param table.
++#pragma once
++
++#include <chrono>
++#include <cstdio>
++#include <filesystem>
++#include <fstream>
++#include <sstream>
++#include <string>
++
++#include "fiber/graph_loader.h"
++
++namespace twist::callgraph {
++
++// Comments and layout are the author's; the token stream is the contract.
++inline std::string tokens_of(const std::string& text)
++{
++    std::istringstream in(text);
++    std::string line, out;
++    while (std::getline(in, line)) {
++        const auto hash = line.find('#');
++        if (hash != std::string::npos) line.resize(hash);
++        std::istringstream ls(line);
++        std::string w;
++        while (ls >> w) {
++            out += w;
++            out += ' ';
++        }
++    }
++    return out;
++}
++
++inline std::string read_file(const std::filesystem::path& p)
++{
++    std::ifstream in(p, std::ios::binary);
++    if (!in) throw std::runtime_error("cannot read " + p.string());
++    std::ostringstream ss;
++    ss << in.rdbuf();
++    return ss.str();
++}
++
++inline void write_file(const std::filesystem::path& p, const std::string& text)
++{
++    std::filesystem::create_directories(p.parent_path());
++    std::ofstream out(p, std::ios::binary);
++    if (!out) throw std::runtime_error("cannot write " + p.string());
++    out << text;
++}
++
++// Parse one text graph against a closure; returns the loader's reason on
++// failure (empty on success). The temp name is unique per call — steady_clock
++// tick plus a process-local serial — so two concurrent runs cannot collide.
++inline std::string parse_or_reason(const std::string& text, const std::string& family,
++                                   const KrtOpId64* closure, std::size_t closure_count,
++                                   const fiber::KrtParamTable& params)
++{
++    static unsigned long long serial = 0;
++    const std::filesystem::path tmp =
++        std::filesystem::temp_directory_path() /
++        ("dsl_" + family + "_" +
++         std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()) +
++         "_" + std::to_string(serial++) + ".graph");
++    write_file(tmp, text);
++    fiber::ParsedGraph g;
++    std::string err;
++    const bool ok = fiber::GraphLoaderParse(tmp.string(), closure, closure_count, params, g, err);
++    std::filesystem::remove(tmp);
++    return ok ? std::string() : err;
++}
++
++} // namespace twist::callgraph
+diff --git a/devtool/callgraph/dense_graphs.cu b/devtool/callgraph/dense_graphs.cu
+index 19ec029..5361fb3 100644
+--- a/devtool/callgraph/dense_graphs.cu
++++ b/devtool/callgraph/dense_graphs.cu
+@@ -1,5 +1,5 @@
+ // dense_graphs.cu — the callgraph DSL applied to the seven chain-shaped
+-// families of this deployment.
++// families of the dense_llm deployment.
+ //
+ // This file is what a model author writes instead of the graph files: two
+ // builder functions (residual and parallel_residual), seven table rows, and
+@@ -7,23 +7,18 @@
+ // parallel-residual builder: layer_norm / gelu / add3 close the block on the
+ // same stream, i.e. a different graph shape, not a different table row.
+ //
+-// Usage (devtool, host only):
+-//   twist_callgraph_gen --out   <dir>   write <dir>/<family>/graph_{prefill,decode}.graph
+-//   twist_callgraph_gen --check <root>  regenerate in memory and compare with the
+-//                                       committed graphs under <root>/<family>/graphs
+-//   twist_callgraph_gen --selftest      negative vectors (closure / template / slot)
+-//
+-// Exit code: 0 = all requested checks passed, 1 = something did not.
++// It no longer owns main(): the generator walks a registry (callgraph_families.h)
++// so that a second deployment can add families without touching this file.
++// What this TU contributes is register_dense_llm_families() + dense_llm_selftest().
+ 
+-#include <chrono>
+ #include <cstdio>
+ #include <filesystem>
+-#include <fstream>
+-#include <sstream>
+ #include <stdexcept>
+ #include <string>
+ #include <vector>
+ 
++#include "callgraph_families.h"
++#include "callgraph_io.h"
+ #include "families/callgraph_dsl.h"
+ #include "families/callgraph_params.h"
+ #include "families/gpt_neox/gpt_neox_ops.h"
+@@ -183,6 +178,8 @@ std::string build_chain(const Family& f, bool prefill)
+                                                : build_residual_chain(f, prefill);
+ }
+ 
++} // namespace
++
+ const Family& family_named(const std::string& name)
+ {
+     for (const auto& f : kFamilies)
+@@ -190,63 +187,12 @@ const Family& family_named(const std::string& name)
+     throw std::runtime_error("no such family in the table: " + name);
+ }
+ 
+-// Comments and layout are the author's; the token stream is the contract.
+-std::string tokens_of(const std::string& text)
+-{
+-    std::istringstream in(text);
+-    std::string line, out;
+-    while (std::getline(in, line)) {
+-        const auto hash = line.find('#');
+-        if (hash != std::string::npos) line.resize(hash);
+-        std::istringstream ls(line);
+-        std::string w;
+-        while (ls >> w) {
+-            out += w;
+-            out += ' ';
+-        }
+-    }
+-    return out;
+-}
+-
+-std::string read_file(const fs::path& p)
+-{
+-    std::ifstream in(p, std::ios::binary);
+-    if (!in) throw std::runtime_error("cannot read " + p.string());
+-    std::ostringstream ss;
+-    ss << in.rdbuf();
+-    return ss.str();
+-}
+-
+-void write_file(const fs::path& p, const std::string& text)
+-{
+-    fs::create_directories(p.parent_path());
+-    std::ofstream out(p, std::ios::binary);
+-    if (!out) throw std::runtime_error("cannot write " + p.string());
+-    out << text;
+-}
+-
+-// Parse one text graph against the family closure; returns the loader's reason
+-// on failure (empty on success).
++// Thin shell over the shared loader probe: it fills in this family's closure and
++// the deployment's param table, so a caller never has to remember either.
+ std::string parse_or_reason(const std::string& text, const Family& f)
+ {
+-    // Unique per call: steady_clock tick plus a process-local serial, so two
+-    // concurrent runs in the same second cannot collide on the temp name.
+-    static unsigned long long serial = 0;
+-    const fs::path tmp = fs::temp_directory_path() /
+-                         ("dsl_" + std::string(f.name) + "_" +
+-                          std::to_string(std::chrono::steady_clock::now()
+-                                             .time_since_epoch().count()) +
+-                          "_" + std::to_string(serial++) + ".graph");
+-    write_file(tmp, text);
+-    twist::fiber::ParsedGraph g;
+-    std::string err;
+-    // The production signature: a graph that declares params needs the
+-    // deployment table, otherwise every claim is refused as unverifiable.
+-    const bool ok = twist::fiber::GraphLoaderParse(tmp.string(), f.closure,
+-                                                   f.closure_count,
+-                                                   params::table(), g, err);
+-    fs::remove(tmp);
+-    return ok ? std::string() : err;
++    return twist::callgraph::parse_or_reason(text, f.name, f.closure, f.closure_count,
++                                             params::table());
+ }
+ 
+ int failures = 0;
+@@ -339,55 +285,32 @@ int run_selftest()
+     return failures == 0 ? 0 : 1;
+ }
+ 
+-int run_check(const fs::path& root)
+-{
+-    for (const auto& f : kFamilies) {
+-        for (const bool prefill : {true, false}) {
+-            const std::string file = prefill ? "graph_prefill.graph" : "graph_decode.graph";
+-            const fs::path committed = root / f.name / "graphs" / file;
+-            const std::string mine  = build_chain(f, prefill);
+-            const std::string reason = parse_or_reason(mine, f);
+-            check(reason.empty(), std::string(f.name) + "/" + file + " parses");
+-            if (!reason.empty()) std::printf("     %s\n", reason.c_str());
+-
+-            const std::string theirs = read_file(committed);
+-            const bool same = tokens_of(mine) == tokens_of(theirs);
+-            check(same, std::string(f.name) + "/" + file +
+-                        " token-identical to the committed graph");
+-            if (!same) {
+-                std::printf("     committed: %s\n", tokens_of(theirs).c_str());
+-                std::printf("     generated: %s\n", tokens_of(mine).c_str());
+-            }
+-        }
+-    }
+-    return failures == 0 ? 0 : 1;
+-}
++// ── registry entry + selftest hook ───────────────────────────────────────────
++namespace {
+ 
+-int run_out(const fs::path& root)
++// The registry row carries no dense-specific field (shape / rope_op / qkv_bias are
++// this deployment's business), so the thunk looks its row up by name.
++std::string dense_build(const twist::callgraph::FamilySpec& spec, bool prefill)
+ {
+-    for (const auto& f : kFamilies) {
+-        for (const bool prefill : {true, false}) {
+-            const fs::path p = root / f.name /
+-                               (prefill ? "graph_prefill.graph" : "graph_decode.graph");
+-            write_file(p, build_chain(f, prefill));
+-            std::printf("wrote %s\n", p.string().c_str());
+-        }
+-    }
+-    return 0;
++    return build_chain(family_named(spec.name), prefill);
+ }
+ 
+ } // namespace
+ 
+-int main(int argc, char** argv)
++namespace twist::callgraph {
++
++void register_dense_llm_families()
+ {
+-    try {
+-        if (argc >= 3 && std::string(argv[1]) == "--out")   return run_out(argv[2]);
+-        if (argc >= 3 && std::string(argv[1]) == "--check") return run_check(argv[2]);
+-        if (argc >= 2 && std::string(argv[1]) == "--selftest") return run_selftest();
+-        std::printf("usage: %s --out <dir> | --check <families root> | --selftest\n", argv[0]);
+-        return 2;
+-    } catch (const std::exception& e) {
+-        std::printf("error: %s\n", e.what());
+-        return 1;
++    for (const Family& f : kFamilies) {
++        twist::callgraph::register_family({f.name, KRT_DEP_DENSE_LLM, f.module_domain,
++                                           f.closure, f.closure_count,
++                                           &dense_build,
++                                           twist::callgraph::AuthorState::authored,
++                                           "dense_graphs.cu",
++                                           params::table()});
+     }
+ }
++
++int dense_llm_selftest() { return run_selftest(); }
++
++} // namespace twist::callgraph
+diff --git a/devtool/callgraph/model_family_graphs.cpp b/devtool/callgraph/model_family_graphs.cpp
+new file mode 100644
+index 0000000..4a3dba0
+--- /dev/null
++++ b/devtool/callgraph/model_family_graphs.cpp
+@@ -0,0 +1,81 @@
++// model_family_graphs.cpp — the DSL entry for the three model-owned deployments.
++//
++// These three have a closure and a segmentation note, and no topology. That is
++// the honest state, not an oversight: the generator does not invent graph shapes,
++// so a family whose author has not written one must READ as unwritten — a SKIP
++// that cannot be mistaken for a pass (see callgraph_gen_main.cpp) and that
++// `--require-authored` upgrades to a failure at packaging time.
++//
++// Where the author writes the topology, per family:
++//
++//   esmfold (KRT_DEP_PROTEIN_FOLD)  deploy_policy/protein_fold/families/esmfold/
++//                                   graphs/SEGMENTATION.md says how many segments
++//                                   and which ones cannot be a single graph.
++//   vit     (KRT_DEP_VIT)           deploy_policy/vit/families/vit/graphs/SEGMENTATION.md
++//   mla     (KRT_DEP_DEEPSEEK_MLA)  deploy_policy/deepseek_mla/families/mla/graphs/SEGMENTATION.md
++//
++// The shape of the code to add is exactly dense_graphs.cu's: a builder that takes
++// (const FamilySpec&, bool prefill), drives dsl::Graph with ops/planes/weights by
++// NAME (never a width — widths are binding-time placeholders, and a node that
++// reads geometry declares its facts via params()), and returns the text. Then flip
++// that row from pending to authored and `--check` starts judging real graphs
++// against the committed ones.
++//
++// This file is deliberately plain C++ (no .cu): it only needs closures and ids,
++// so it compiles with the host compiler and can be edited by a model author who
++// never touches CUDA.
++
++#include "callgraph_families.h"
++
++#include <kruntime/krt_op_registry.h>
++
++#include <protein_fold/families/esmfold/esmfold_ops.h>
++#include <vit/families/vit/vit_ops.h>
++#include <deepseek_mla/families/mla/mla_ops.h>
++
++namespace {
++
++using twist::callgraph::AuthorState;
++using twist::callgraph::FamilySpec;
++
++// A pending row still has to carry the closure it will judge against: the count is
++// what a reader checks against the segmentation note ("31 ATen targets, 9, 10"),
++// and a closure that drifted would otherwise only show up once someone writes the
++// graph.
++constexpr struct {
++    const char*       name;
++    std::uint32_t     deployment_id;
++    const KrtOpId64*  closure;
++    std::size_t       closure_count;
++    const char*       note;
++} kPending[] = {
++    {"esmfold", KRT_DEP_PROTEIN_FOLD,
++     twist::dense::families::esmfold::kEsmfoldOps,
++     twist::dense::families::esmfold::kEsmfoldOpCount,
++     "protein_fold/families/esmfold/graphs/SEGMENTATION.md"},
++    {"vit", KRT_DEP_VIT,
++     twist::dense::families::vit::kVitOps,
++     twist::dense::families::vit::kVitOpCount,
++     "vit/families/vit/graphs/SEGMENTATION.md"},
++    {"mla", KRT_DEP_DEEPSEEK_MLA,
++     twist::dense::families::mla::kMlaOps,
++     twist::dense::families::mla::kMlaOpCount,
++     "deepseek_mla/families/mla/graphs/SEGMENTATION.md"},
++};
++
++} // namespace
++
++namespace twist::callgraph {
++
++void register_model_families()
++{
++    for (const auto& p : kPending) {
++        // module_domain 0: no private ops in any of the three closures today, so
++        // there is no `module` line to write. A family that mints a private op
++        // sets its deployment id here and gets the line for free.
++        register_family({p.name, p.deployment_id, 0, p.closure, p.closure_count,
++                         nullptr, AuthorState::pending, p.note});
++    }
++}
++
++} // namespace twist::callgraph
+-- 
+2.34.1
+
