@@ -2,7 +2,7 @@
 # Twist ids are global: two deployments minting 'the next free number'
 # from the same base collides silently. Merge patches from this list.
 schema_version: 1
-next: 97
+next: 99
 ops:
   KRT_OP_ADD:
     number: 64
@@ -136,3 +136,11 @@ ops:
     number: 96
     family: Tanh
     minted_by: vit
+  KRT_OP_RSQRT:
+    number: 97
+    family: RSqrt
+    minted_by: deepseek_mla
+  KRT_OP_REDUCE_MEAN:
+    number: 98
+    family: ReduceMean
+    minted_by: deepseek_mla

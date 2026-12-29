@@ -136,7 +136,12 @@ def cmd_bootstrap(args: argparse.Namespace) -> int:
     report = json.loads(report_path.read_text(encoding="utf-8"))
     inventory = report.get("targets") or report["discovery"]["targets"]
 
-    errors = check_partition(plan, inventory)
+    from .family_plan import expand_default_artifacts
+    from .kv_face import kv_face_gate
+
+    for target in expand_default_artifacts(plan, inventory):
+        print(f"artifact (by use_default_artifacts): {target}")
+    errors = check_partition(plan, inventory) + kv_face_gate(plan)
     if errors:
         print("family plan rejected:")
         for e in errors:

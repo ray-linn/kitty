@@ -582,6 +582,24 @@ def register_md(plan: Plan, profile: TwistProfile, ops: list[OpResolution],
         "",
         "3. 生成图资产（见 `families/" + fam + "/graphs/SEGMENTATION.md`）。",
         "",
+    ]
+    if plan.kv_face:
+        from .kv_face import face_from_plan
+        face = face_from_plan(plan)
+        ok, why = face.store_kvcache_compatible()
+        lines += [
+            "",
+            "## KV 面（这份计划最容易被含糊过去的一格）",
+            "",
+            f"- 缓存一行：{'latent ' + str(face.latent) if face.is_latent else why} 元素",
+            f"- `heads_kv*head_dim` = {face.heads_kv}x{face.head_dim} = "
+            f"{face.heads_kv * face.head_dim}；latent = {face.latent}",
+            f"- `SdkStoreKvDesc` 的 kv_width 几何承诺：{'可以承载' if ok else '无法承载（' + why + '）'}",
+            f"- 写 cache 只能走 `{plan.kv_write_op}`；走 `StoreKvcache` 会被 "
+            "`pkgen` 的 kv_face_gate 拒（见 tests/test_kv_face.py 的负向量）",
+        ]
+    lines += [
+        "",
         "## 已知债（生成器不假装已解决）",
         "",
         "- 数据侧接口（`AttentionPolicy`、`attention_policy.h`）没有共享的家：本部署拿的是",

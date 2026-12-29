@@ -1,0 +1,74 @@
+# DeepSeek-V3 的 MLA 段（只到 attention，不含 MoE）。
+#
+# 为什么只切这一段：整模型 342 节点里混了两类完全不同的东西。
+#   - MLA attention：普通算子图，但 cache 行是 latent 向量，不是 heads_kv*head_dim；
+#   - MoE 路由：topk/sort/histc/scatter_floor_divide/diff，是控制流，不是算子。
+# 后者按原则归"提升出图"，不在这里占清单（见文件末尾的记账）。
+#
+# KV 面是这份计划唯一真正的挑战：SdkStoreKvDesc 的几何承诺
+#   kv_width == heads_kv * head_dim
+# 对任何 head 数都不成立（4*16=64 vs latent 24），所以写 cache 必须走公共的
+# KRT_OP_FUSED_MLA_KV_WRITE(19)，不许走 KRT_OP_STORE_KVCACHE(5)。
+# 这条由 pkgen 的 kv_face_gate 判：声明 latent 面 + 声明 store_kvcache → 直接拒。
+deployment: deepseek_mla
+deployment_symbol: KRT_DEP_DEEPSEEK_MLA
+deployment_id: 7            # after KRT_DEP_VIT = 6
+family_number_base: 97      # 账本 next
+dtype: BF16
+arch: MLA
+source_report: out/deepseek_mla_discovery_report.json
+
+kv_face:
+  latent: 24               # kv_lora_rank 16 + qk_rope_head_dim 8
+  heads_kv: 4              # 4 * 16 = 64 != 24：正是要打穿的那个承诺
+  head_dim: 16
+  note: "MLA 缓存一行是 latent，不是 heads_kv*head_dim"
+
+kv_write_op: FusedMlaKvWrite     # = 19，公共族；不许用 StoreKvcache(5)
+
+use_default_artifacts: true      # _assert_tensor_metadata / to.dtype / contiguous
+
+buckets:
+  reuse:
+    aten.linear.default: Linear
+
+  new_public:
+    # 号全部由账本给出或按名复用，不重发。
+    aten.add.Tensor: {family: Add, note: "bias、residual、mask 加"}
+    aten.sub.Tensor: {family: Sub, note: "softmax 稳定化前的减 max"}
+    aten.mul.Tensor: {family: Mul, note: "缩放、rope 乘 cos/sin、门控"}
+    aten.cat.default: {family: Concat, note: "k_nope|k_pe 拼接成 latent 行"}
+    aten.matmul.default: {family: MatMul, note: "MLA 吸收式 QK^T / PV，两处，2D/3D batched"}
+    aten.softmax.int: {family: Softmax, note: "dim=-1，fp32 累加（导出写作 .int）"}
+    aten.pow.Tensor_Scalar: {family: Pow, note: "RMSNorm 的 x^2"}
+    aten.mean.dim: {family: ReduceMean, note: "RMSNorm 的 mean(dim=-1, keepdim)；twist 只有 ReduceSum，需新族"}
+    aten.rsqrt.default: {family: RSqrt, note: "RMSNorm 的 1/sqrt(mean+eps)；twist 无此公共族"}
+
+  plumbing:
+    - aten.slice.Tensor
+    - getitem
+    - aten.view.default
+    - aten.transpose.int
+    - aten.split_with_sizes.default
+    - aten.unsqueeze.default
+    - aten.expand.default
+    - aten.reshape.default
+
+  export_artifact:
+    # eval 下 attention_dropout=0 -> 恒等，只是导出残留。
+    - aten.dropout.default
+
+  needs_template:
+    # transformers 为了省一次 cat 拷贝，写成 new_empty + 两次 copy_ 切片填充；
+    # 对 runtime 等价于"分配 + 写入"，由 Concat 或 plane 分配承担，不生成 kernel。
+    - aten.new_empty.default
+    - aten.copy_.default
+
+  unrepresentable: []
+  private_candidate: {}
+
+# ── 不在本段的账（整模型探针实测，见 out/probe_deepseek_v3.json）──
+# MoE 路由：aten.topk(2) / aten.sort(1) / aten.histc(1) / aten.scatter_.value(1) /
+#   aten.floor_divide(1) / aten.diff(1) / aten.index_copy_(1) —— 数据相关控制流，
+#   归"图外提升"，既不是算子也不该发号。等 MoE 真进部署时，它的正确形状是
+#   host 侧路由 + 每专家一次 GEMM，而不是一个 Router kernel。

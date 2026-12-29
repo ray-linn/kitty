@@ -20,6 +20,17 @@ import yaml
 
 from .twist import TwistProfile, hex_opid, make_public_op_id
 
+# Export residue that appears in every torch.export graph and never computes a
+# model op. Enumerated so a plan can opt in by name (`use_default_artifacts`).
+DEFAULT_ARTIFACTS = (
+    "aten._assert_tensor_metadata.default",   # exporter's own shape assertion
+    "aten.to.dtype",                          # dtype plumbing left by export
+    "aten.to.dtype_layout",
+    "aten.to.device",
+    "aten.alias.default",
+    "aten.contiguous.default",
+)
+
 BUCKETS = ("reuse", "new_public", "plumbing", "export_artifact",
            "needs_template", "unrepresentable", "private_candidate")
 
@@ -67,6 +78,9 @@ class Plan:
     needs_template: list[str] = field(default_factory=list)
     unrepresentable: list[str] = field(default_factory=list)
     private_candidate: dict[str, str] = field(default_factory=dict)
+    kv_face: dict = field(default_factory=dict)
+    kv_write_op: str = ""
+    use_default_artifacts: bool = False
 
     def profile_deps(self) -> dict[str, int]:
         return {self.deployment_symbol: self.deployment_id}
@@ -111,6 +125,9 @@ def load_plan(path: str | Path) -> Plan:
         arch=raw.get("arch", ""),
         family_number_base=int(raw.get("family_number_base", 64)),
         source_report=raw.get("source_report", ""),
+        kv_face=raw.get("kv_face") or {},
+        kv_write_op=str(raw.get("kv_write_op", "")),
+        use_default_artifacts=bool(raw.get("use_default_artifacts")),
     )
     b = raw["buckets"]
 
@@ -130,7 +147,26 @@ def load_plan(path: str | Path) -> Plan:
     for target, spec in (b.get(PRIVATE) or {}).items():
         plan.private_candidate[target] = (spec if isinstance(spec, str)
                                           else spec.get("note", ""))
+
     return plan
+
+
+def expand_default_artifacts(plan: Plan, inventory: dict[str, int]) -> list[str]:
+    """Opt-in expansion, bounded by the inventory.
+
+    Only targets this graph actually contains are added: a hard-coded list would
+    otherwise classify things that are not there, and "classified but absent"
+    is the same class of lie as "present but unclassified". Returns what it
+    added so the caller can print it instead of acting silently.
+    """
+    if not plan.use_default_artifacts:
+        return []
+    added: list[str] = []
+    for target in DEFAULT_ARTIFACTS:
+        if target in inventory and plan.bucket_of(target) is None:
+            plan.export_artifact.append(target)
+            added.append(target)
+    return added
 
 
 def check_partition(plan: Plan, inventory: dict[str, int]) -> list[str]:

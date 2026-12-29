@@ -205,3 +205,46 @@ python3 -m pkgen.cli bootstrap --plan deployments/vit.yaml --out out/vit_twist
 Twist 的 op 号是全局身份，但每份计划是单独写的。两个计划各自从 `family_number_base` 起"发下一个空号"就会撞：蛋白折的 `Clamp=65` 和 ViT 的 `Concat=65` 是同一个 id 两个算子，而两边永远不互相 include，编译期不会报。
 
 所以发号不再是计划内的动作：`resolve_ops` 的查找顺序是 **twist 注册表 → 账本 → 发新号**，账本记下每个族拿过的号，后一个部署复用而不是再发一个。ViT 因此拿到 `Add=64`、`Compare=66`（蛋白折已发）和 `Concat=93`/`Conv2d=94`/`Sdpa=95`/`Tanh=96`（新发，`next` 已到 97）。合并补丁时按账本合并，一次就够。
+
+## 第三个部署：DeepSeek-V3 的 MLA 段
+
+```sh
+PYTHONPATH=. python3 examples/deepseek_mla_probe.py     # 只导 attention 段
+python3 -m pkgen.cli bootstrap --plan deployments/deepseek_mla.yaml --out out/deepseek_mla_twist
+```
+
+只切 attention，不切整个模型：整模型实测 342 节点 / 54 种 ATen，里面混了 MoE 路由
+（`topk`/`sort`/`histc`/`scatter_floor_divide`/`diff`）——那是控制流，归"提升出图"，
+不进清单也不发号。attention 段单独导出是 81 节点 / 24 种 ATen。
+
+**它打穿的是一条几何承诺**：`SdkStoreKvDesc` 写着 `kv_width == heads_kv * head_dim`，
+而 MLA 的缓存一行是 latent（`kv_lora_rank 16 + qk_rope_head_dim 8 = 24`），
+`heads_kv*head_dim` 是 `4×16=64`，任何 head 数都对不上。所以这族写 cache 只能走
+公共的 `KRT_OP_FUSED_MLA_KV_WRITE=19`，不许走 `KRT_OP_STORE_KVCACHE=5`。
+
+这条现在由 `pkgen/kv_face.py` 判，两个方向都判：
+
+| 声明 | 写 op | 结果 |
+| --- | --- | --- |
+| latent 24 | `StoreKvcache` | 拒：`SdkStoreKvDesc` 的几何承诺无法承载 |
+| latent 24 | `FusedMlaKvWrite` | 放行 |
+| 8×128 | `StoreKvcache` | 放行 |
+| 8×128 | `FusedMlaKvWrite` | 拒：假声明 |
+
+判据外部可复核：左边是 twist 头文件里的原话，右边是 gap 的退出码，不靠记忆。
+
+op 账：9 个族，**7 个复用账本号**（`Add=64` `MatMul=76` `Mul=77` `Pow=79` `Softmax=87`
+`Sub=90` `Concat=93`），只新发 `RSqrt=97`、`ReduceMean=98`——twist 只有 `ReduceSum`，
+RMSNorm 的 `mean(dim=-1)` 得单开一族。
+
+`use_default_artifacts: true` 是显式开关，不是隐式默认：只把**清单里真实存在**的
+导出残留（`_assert_tensor_metadata` / `to.dtype` / `contiguous`）并进 artifact 桶，
+扩进来的每一条都会打印；清单里没有的不会被硬塞（否则就是"分类了但不存在"，和
+"存在但没分类"是同一类谎）。
+
+### 顺带发现：同一个模型，两种闭包
+
+整模型导出里 MLA 走的是 `aten.scaled_dot_product_attention`；单独导出 attention 模块时
+（`_attn_implementation` 为 None，走手写路径）是 `matmul + softmax + matmul`。
+**闭包取决于 attention dispatch，而不只取决于架构**——所以部署清单必须钉住导出路径，
+否则同一份计划在另一台机器上会得到另一套算子。
