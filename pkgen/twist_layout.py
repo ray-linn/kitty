@@ -35,6 +35,7 @@ import re
 from dataclasses import dataclass
 from pathlib import Path
 
+from .op_ledger import OpLedger
 from .family_plan import (Plan, registry_name, NEW_PUBLIC, REUSE, PRIVATE)
 from .twist import TwistProfile, hex_opid, make_public_op_id
 
@@ -58,18 +59,22 @@ class OpResolution:
     number: int
     is_new: bool         # False -> twist already mints this number
     members: tuple[str, ...]  # ATen targets that resolve to this family
+    source: str = "minted"   # twist_registry | ledger | minted
 
     @property
     def opid(self) -> int:
         return (self.number << 32) | (0 << 16) | 0x03  # ns=twist, bf16
 
 
-def resolve_ops(plan: Plan, profile: TwistProfile) -> tuple[list[OpResolution], list[str]]:
+def resolve_ops(plan: Plan, profile: TwistProfile,
+                ledger: OpLedger | None = None) -> tuple[list[OpResolution], list[str]]:
     """Map every plan family onto a registry name, reusing existing numbers.
 
-    Returns (resolutions sorted by name, warnings). A family whose CamelCase
-    name already exists in the registry under either spelling is REUSED: giving
-    it a second number would put the same op in two closures under two ids.
+    Returns (resolutions sorted by name, warnings). Lookup order is
+    twist registry -> op ledger -> mint. The first two are reuses: giving an
+    existing family a second number puts the same op in two closures under two
+    ids, and for the ledger it also collides with another deployment's op that
+    happens to sit on the same number.
     """
     warnings: list[str] = []
     grouped: dict[str, list[str]] = {}
@@ -82,21 +87,28 @@ def resolve_ops(plan: Plan, profile: TwistProfile) -> tuple[list[OpResolution], 
     for name in sorted(grouped):
         candidates = [registry_name(name), "KRT_OP_" + name.upper(), "KRT_OP_" + snake(name).upper()]
         hit = next((c for c in candidates if c in profile.families), None)
-        if hit is None:
-            # Not in the registry: a fresh number is needed, and the registry
-            # patch must be merged before this header can build for real.
-            reg = registry_name(name)
-            if reg in {o.registry for o in out}:
-                reg = reg + "_T"
-            out.append(OpResolution(name, reg, next_number, True, tuple(grouped[name])))
-            next_number += 1
-        else:
+        if hit is not None:
             out.append(OpResolution(name, hit, profile.families[hit], False,
-                                    tuple(grouped[name])))
+                                    tuple(grouped[name]), "twist_registry"))
             if name in reuse_names:
                 warnings.append(
                     f"{name} is both reuse and new_public; it resolves to the existing "
                     f"{hit}={profile.families[hit]} and is emitted once")
+            continue
+        reg = registry_name(name)
+        if reg in {o.registry for o in out}:
+            reg = reg + "_T"
+        led = ledger.lookup(name) if ledger is not None else None
+        if led is not None:
+            # Some earlier deployment already minted this family: same op, same
+            # number. is_new stays True because twist's registry still has no
+            # such symbol -- the human merge is still owed, but only once.
+            out.append(OpResolution(name, led.registry, led.number, True,
+                                    tuple(grouped[name]), "ledger"))
+        else:
+            number = ledger.mint(name, reg, plan.deployment) if ledger is not None else next_number
+            out.append(OpResolution(name, reg, number, True, tuple(grouped[name]), "minted"))
+            next_number = max(next_number, number) + (0 if ledger is not None else 1)
     return out, warnings
 
 
@@ -601,11 +613,11 @@ def register_md(plan: Plan, profile: TwistProfile, ops: list[OpResolution],
 
 
 def emit_twist_layout(plan: Plan, profile: TwistProfile, out_dir: str | Path,
-                      inventory: dict[str, int]) -> Path:
+                      inventory: dict[str, int], ledger: OpLedger | None = None) -> Path:
     out = Path(out_dir)
     dep = out / DEPLOYMENTS_DIR / plan.deployment
     fam = family_dir_name(plan)
-    ops, warnings = resolve_ops(plan, profile)
+    ops, warnings = resolve_ops(plan, profile, ledger)
 
     (dep / "contracts").mkdir(parents=True, exist_ok=True)
     (dep / "families" / fam / "graphs").mkdir(parents=True, exist_ok=True)

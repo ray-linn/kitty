@@ -145,8 +145,11 @@ def cmd_bootstrap(args: argparse.Namespace) -> int:
 
     args.out = args.out or str(DEFAULT_OUT / plan.deployment)
     if args.layout == "twist":
+        from .op_ledger import OpLedger
         from .twist_layout import emit_twist_layout, family_dir_name, resolve_ops
-        out = emit_twist_layout(plan, profile, args.out, inventory)
+        ledger = OpLedger.load(args.op_ledger, base=plan.family_number_base)
+        out = emit_twist_layout(plan, profile, args.out, inventory, ledger)
+        ledger.save()
         fam = family_dir_name(plan)
         ops, warnings = resolve_ops(plan, profile)
         new = [r for r in ops if r.is_new]
@@ -232,6 +235,8 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--out", default=None)
     p.add_argument("--report", default=None)
     p.add_argument("--twist", default=str(DEFAULT_TWIST))
+    p.add_argument("--op-ledger", default=str(PKG_ROOT / "deployments" / "op_ledger.yaml"),
+                   help="全局发号账本；跨部署同族复用号，避免两个计划各发一个号")
     p.add_argument("--layout", choices=("twist", "legacy"), default="twist",
                    help="twist: 2026-12 one-directory-per-family layout (default); "
                         "legacy: the pre-reorg flat bootstrap")

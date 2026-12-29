@@ -179,3 +179,29 @@ python3 -m pkgen.cli check-contract --deploy-policy out/protein_fold_twist/deplo
 （`LayerNorm` 必须复用 `KRT_OP_LAYERNORM=25`）、契约与闭包数量一致、不造假图、
 两个注册点都指向该族、部署根缺 host 骨架时 `FATAL_ERROR`、三份头能编、`check_contract_copy`
 能判出 stale。twist 检出不在时这些测试 SKIP 而不是 PASS。
+
+## 第二个部署：ViT
+
+```sh
+PYTHONPATH=. python3 examples/vit_probe.py            # 真实 ViTModel -> out/vit_discovery_report.json
+python3 -m pkgen.cli bootstrap --plan deployments/vit.yaml --out out/vit_twist
+```
+
+77 个 call_function 节点、18 种 ATen 目标，分成 8 个 op family（+ 复用 Linear）：
+
+| 分桶 | 内容 |
+| --- | --- |
+| reuse | `linear` ×13 → `Linear` |
+| 按名复用已有号 | `layer_norm`→`KRT_OP_LAYERNORM=25`、`gelu`→`KRT_OP_GELU_UNARY=43`（不是 `GELU=21`，那是 GeGLU 的拼接行版） |
+| new_public | `Add`、`Compare`、`Concat`、`Conv2d`、`Sdpa`、`Tanh` |
+| plumbing | unsqueeze / transpose / view / reshape / expand / flatten / select |
+| export_artifact | `dropout`（eval 恒等，进图只是导出残留） |
+| needs_template | `arange`（位置 id 是初始化期常量表） |
+
+**关键判断：`scaled_dot_product_attention` 不复用 `AttentionCore`。** ViT 是双向全注意力、无 KV cache、无 causal mask，而 `AttentionCore` 是带 cache 的融合 decode/prefill 算子。拿它套 ViT 要么塞一个空 cache 假装在 decode，要么把双向注意力说成因果——负向量过不了，所以按"语义不同就开新策略"发 `KRT_OP_SDPA`。这也正好守住"KV 只接接口"：ViT 这条路径根本不碰 KV。
+
+## 发号账本 `deployments/op_ledger.yaml`
+
+Twist 的 op 号是全局身份，但每份计划是单独写的。两个计划各自从 `family_number_base` 起"发下一个空号"就会撞：蛋白折的 `Clamp=65` 和 ViT 的 `Concat=65` 是同一个 id 两个算子，而两边永远不互相 include，编译期不会报。
+
+所以发号不再是计划内的动作：`resolve_ops` 的查找顺序是 **twist 注册表 → 账本 → 发新号**，账本记下每个族拿过的号，后一个部署复用而不是再发一个。ViT 因此拿到 `Add=64`、`Compare=66`（蛋白折已发）和 `Concat=93`/`Conv2d=94`/`Sdpa=95`/`Tanh=96`（新发，`next` 已到 97）。合并补丁时按账本合并，一次就够。

@@ -1,0 +1,51 @@
+# Hand-written classification of the ViT ATen inventory into a family plan.
+#
+# ViT asks the question ESMFold did not: its attention has no KV cache and no
+# causal mask, so `KRT_OP_ATTENTION_CORE` (the fused cached-decode op) is the
+# one public op that does NOT fit. Reusing it would mean passing an empty cache
+# and pretending a bidirectional pass is a decode step -- the negative vector
+# for that op fails, so it is not the same capability.
+#
+# Rule: 公共有 -> 用公共; 公共没有、或语义不同 -> 在 policy 下开新策略.
+deployment: vit
+deployment_symbol: KRT_DEP_VIT
+deployment_id: 6            # after KRT_DEP_PROTEIN_FOLD = 5
+family_number_base: 93      # 只在新族还没有账本号时用；账本 next 已到 93
+dtype: BF16
+arch: ViT
+source_report: out/vit_discovery_report.json
+
+buckets:
+  reuse:
+    # dense_llm 公共集里唯一真正同义的一项：无 bias 的 2D/3D GEMM。
+    aten.linear.default: Linear
+
+  new_public:
+    aten.layer_norm.default: {family: LayerNorm, note: "twist 已有 KRT_OP_LAYERNORM=25，复用号；normalized_shape+eps"}
+    aten.gelu.default: {family: GeluUnary, note: "twist 已有 KRT_OP_GELU_UNARY=43，复用号；erf-exact unary，非 GeGLU 的 21"}
+    aten.add.Tensor: {family: Add, note: "broadcast；cls token 偏置、residual、bias 加"}
+    aten.cat.default: {family: Concat, note: "cls token 与 patch 序列拼接，dim=1"}
+    aten.conv2d.default: {family: Conv2d, note: "patch embed：kernel==stride==patch_size，可退化为 im2col+GEMM"}
+    aten.scaled_dot_product_attention.default: {family: Sdpa, note: "双向全注意力，无 mask 无 cache；不复用 AttentionCore"}
+    aten.ge.Scalar: {family: Compare, note: "mask 生成 eq/ne/lt/le/gt/ge -> mask"}
+    aten.tanh.default: {family: Tanh, note: "unary，twist 无此公共族"}
+
+  plumbing:
+    - aten.unsqueeze.default
+    - aten.transpose.int
+    - aten.view.default
+    - aten.reshape.default
+    - aten.expand.default
+    - aten.flatten.using_ints
+    - aten.select.int
+
+  export_artifact:
+    # eval 模式下 dropout 恒等；它进图只是导出产物，不许变成 kernel。
+    - aten.dropout.default
+
+  needs_template:
+    # 位置 id 是初始化期常量表，不是运行时算子（4 处 arange 全是同一张表）。
+    - aten.arange.default
+
+  unrepresentable: []
+  private_candidate: {}
