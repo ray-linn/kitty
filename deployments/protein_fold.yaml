@@ -14,7 +14,7 @@
 deployment: protein_fold
 deployment_symbol: KRT_DEP_PROTEIN_FOLD
 deployment_id: 5          # next after KRT_DEP_VULKAN_POLICY = 4
-family_number_base: 44      # twist registry tail+1（尾号读取，不手写理想值）
+family_number_base: 45      # twist registry tail+1（尾号读取，不手写理想值）
 dtype: BF16
 arch: ESMFold
 source_report: out/esmfold_discovery_report.json

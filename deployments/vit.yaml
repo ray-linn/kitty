@@ -10,7 +10,7 @@
 deployment: vit
 deployment_symbol: KRT_DEP_VIT
 deployment_id: 6            # after KRT_DEP_PROTEIN_FOLD = 5
-family_number_base: 44      # twist registry tail+1（尾号读取，不手写理想值）
+family_number_base: 45      # twist registry tail+1（尾号读取，不手写理想值）
 dtype: BF16
 arch: ViT
 source_report: out/vit_discovery_report.json

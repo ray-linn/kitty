@@ -7,149 +7,156 @@
 # order; it does not get to choose it. Read the base with
 # `pkgen.op_ledger.base_from_registry()`, not from a constant.
 #
+# 2026-12-29 rebase: the tail was read from 8ee8a51, which did not yet carry
+# KRT_OP_LOGIT_SOFTCAP = 44 that `twist-op-race` had already appended. Reading one
+# branch's tail is not the same as knowing the lowest free number: the band moved
+# 44..78 -> 45..79. The pin that catches this at merge time is twist-side
+# (kernel/test/model_families_rig.cpp P4 + the registry's baseline static_asserts),
+# because an emitter cannot see refs it did not check out.
+#
 # Why the base is read and not written down: two plans minting "the next free
 # number" from their own bases is how Concat ends up 65 while Clamp is also 65 —
 # same id, two ops, no compile error, because no deployment includes another.
 schema_version: 1
-next: 79
+next: 80
 ops:
   KRT_OP_ADD:
-    number: 44
+    number: 45
     family: Add
     minted_by: protein_fold
   KRT_OP_CLAMP:
-    number: 45
+    number: 46
     family: Clamp
     minted_by: protein_fold
   KRT_OP_COMPARE:
-    number: 46
+    number: 47
     family: Compare
     minted_by: protein_fold
   KRT_OP_COS:
-    number: 49
+    number: 50
     family: Cos
     minted_by: protein_fold
   KRT_OP_CROSS:
-    number: 50
+    number: 51
     family: Cross
     minted_by: protein_fold
   KRT_OP_CUMSUM:
-    number: 51
+    number: 52
     family: Cumsum
     minted_by: protein_fold
   KRT_OP_DIV:
-    number: 52
+    number: 53
     family: Div
     minted_by: protein_fold
   KRT_OP_EMBEDDING:
-    number: 53
+    number: 54
     family: Embedding
     minted_by: protein_fold
   KRT_OP_ERF:
-    number: 54
+    number: 55
     family: Erf
     minted_by: protein_fold
   KRT_OP_GATHER:
-    number: 55
+    number: 56
     family: Gather
     minted_by: protein_fold
   KRT_OP_LOGICAL_AND:
-    number: 56
+    number: 57
     family: LogicalAnd
     minted_by: protein_fold
   KRT_OP_MASKED_FILL:
-    number: 57
+    number: 58
     family: MaskedFill
     minted_by: protein_fold
   KRT_OP_MAT_MUL:
-    number: 58
+    number: 59
     family: MatMul
     minted_by: protein_fold
   KRT_OP_MUL:
-    number: 59
+    number: 60
     family: Mul
     minted_by: protein_fold
   KRT_OP_NEG:
-    number: 60
+    number: 61
     family: Neg
     minted_by: protein_fold
   KRT_OP_POW:
-    number: 61
+    number: 62
     family: Pow
     minted_by: protein_fold
   KRT_OP_RECIPROCAL:
-    number: 62
+    number: 63
     family: Reciprocal
     minted_by: protein_fold
   KRT_OP_REDUCE_MAX:
-    number: 63
+    number: 64
     family: ReduceMax
     minted_by: protein_fold
   KRT_OP_REDUCE_SUM:
-    number: 65
+    number: 66
     family: ReduceSum
     minted_by: protein_fold
   KRT_OP_RELU:
-    number: 66
+    number: 67
     family: Relu
     minted_by: protein_fold
   KRT_OP_RSUB:
-    number: 68
+    number: 69
     family: Rsub
     minted_by: protein_fold
   KRT_OP_SIGMOID:
-    number: 70
+    number: 71
     family: Sigmoid
     minted_by: protein_fold
   KRT_OP_SIN:
-    number: 71
+    number: 72
     family: Sin
     minted_by: protein_fold
   KRT_OP_SOFTMAX:
-    number: 72
+    number: 73
     family: Softmax
     minted_by: protein_fold
   KRT_OP_SOFTPLUS:
-    number: 73
+    number: 74
     family: Softplus
     minted_by: protein_fold
   KRT_OP_SQRT:
-    number: 74
+    number: 75
     family: Sqrt
     minted_by: protein_fold
   KRT_OP_SUB:
-    number: 75
+    number: 76
     family: Sub
     minted_by: protein_fold
   KRT_OP_VECTOR_NORM:
-    number: 77
+    number: 78
     family: VectorNorm
     minted_by: protein_fold
   KRT_OP_WHERE:
-    number: 78
+    number: 79
     family: Where
     minted_by: protein_fold
   KRT_OP_CONCAT:
-    number: 47
+    number: 48
     family: Concat
     minted_by: vit
   KRT_OP_CONV2D:
-    number: 48
+    number: 49
     family: Conv2d
     minted_by: vit
   KRT_OP_SDPA:
-    number: 69
+    number: 70
     family: Sdpa
     minted_by: vit
   KRT_OP_TANH:
-    number: 76
+    number: 77
     family: Tanh
     minted_by: vit
   KRT_OP_RSQRT:
-    number: 67
+    number: 68
     family: RSqrt
     minted_by: deepseek_mla
   KRT_OP_REDUCE_MEAN:
-    number: 64
+    number: 65
     family: ReduceMean
     minted_by: deepseek_mla
