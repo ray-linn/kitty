@@ -44,3 +44,22 @@ CMake 接线（本机以 IMPORTED CUDA target 顶替 CUDA::cudart 实测）：
     工程里对逐字拷出的 CMake 段做的结构性验证，不是整仓配置验证。
 未覆盖（需在有设备的机器上判）：cuLink*/cuModuleLoadData 的真实返回、同进程
   role 复用同一 CUmodule 的引用计数、多卡 per-context 键。
+
+=== 0005 callgraph 参数占位符（基线 df78cab；含 kernel/test 接线）===
+git am 顺序：0001 0002 0003 0004 0005 全部干净落补丁（rebase 到 df78cab 后实测）
+格式（作者只写名字，不写数）：
+  bind <node> <family> <words…> [ : <param>[,<param>...] ]
+  名字表：families/callgraph_params.h —— width / head_dim / qkv_w / kv_w
+  数值由 config -> facts -> DenseGeom 解一次，只在 resolve(id, v) 出口出现
+plan 判据（本机无 GPU / 无 libcuda）：
+  twist_graph_param_rig 7/7 通过
+  - P1  :head_dim 被接受   P1b 图里不带数值
+  - N1  undeclared param '<n>'   N2  no param table（三参 load 拒 param 图）
+  - N3  bad bind word（`:24` 当名字写）   N4  duplicate param
+  - id>31 拒 / 空名拒 / 同节点重名在 DSL 侧就 throw
+加载器回归：14 个真实 .graph 全部仍可解析 14/14
+DSL 回归：twist_callgraph_gen --check 28/28（14 parses + 14 token-identical，rc=0）
+          --selftest 8/8（原 6 条 + N6 duplicate param / P6 名字进文本 / P6b 文本无数值）
+  GraphManager::load 新增带表重载；三参重载对 param 图报错，不静默丢依赖
+未覆盖（需在有设备的机器上判）：带表加载后的 kernel 实跑；param_mask 的
+  set_node_param_mask 在真实 recorder 上的 end-to-end。

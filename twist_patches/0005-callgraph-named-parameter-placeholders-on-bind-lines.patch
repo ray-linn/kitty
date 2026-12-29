@@ -1,0 +1,779 @@
+From 8ee8a51e2b2abdbe3851ab5c4ffa0efe6041bc50 Mon Sep 17 00:00:00 2001
+From: octo <octo@localhost>
+Date: Tue, 29 Dec 2026 10:28:02 +0800
+Subject: [PATCH] callgraph: named parameter placeholders on bind lines,
+ resolved from config
+
+A graph could not say "this node depends on head_dim" without either writing the
+number (a second solver beside config -> facts -> DenseGeom) or saying nothing
+(the dependency silently dropped). The bind line now carries NAMES:
+
+    bind <node> <family> <words...> [ : <param>[,<param>...] ]
+
+- graph_loader: parses the clause, resolves names through a deployment-supplied
+  KrtParamTable, stores bits in ParsedGraph::param_mask. Unknown name, no table
+  on the load path, a NUMBER written where a name belongs, and a duplicate on one
+  node are all refused with the offending token in the message.
+- GraphManager grows a load() taking the table (the 3-argument overload keeps
+  refusing param graphs rather than loading them with the dependency dropped),
+  plus node_param_mask(); dense_llm passes families::params::table().
+- families/callgraph_params.h: name -> id for width/head_dim/qkv_w/kv_w, plus
+  resolve()/check_mask() reading values out of a DenseGeom-fed view. A name
+  without a solver, or a solver without a name, is the drift this file prevents;
+  an unsolved (0) fact is refused, because a zero-filled fact is the most
+  plausible-looking wrong number there is.
+- callgraph_dsl: Dag::params appends to the last pushed node and emits the comma
+  list; duplicate names throw at build time.
+- kernel/test/graph_param_rig.cpp (+ CMake): 1 acceptance, 4 refusals.
+- devtool --selftest: N6 duplicate param refused, P6/P6b emitted text carries the
+  name and no value.
+
+Rig: graph_param_rig 7/7; parse-all 14/14 committed graphs; --check 28/28;
+--selftest 8/8.
+
+Co-authored-by: Copilot <223556219+Copilot@users.noreply.github.com>
+---
+ .../dense_llm/families/callgraph_dsl.h        |  37 ++++-
+ .../dense_llm/families/callgraph_params.h     | 100 ++++++++++++++
+ .../dense_llm/plugin/dense_resources.h        |   7 +-
+ devtool/callgraph/README.md                   |  14 ++
+ devtool/callgraph/dense_graphs.cu             |  27 ++++
+ kernel/fiber/graph_loader.cpp                 |  94 ++++++++++++-
+ kernel/fiber/graph_loader.h                   |  61 ++++++++-
+ kernel/fiber/graph_manager.h                  |  15 ++
+ kernel/fiber/host/graph_manager_host.cpp      |  30 ++++
+ kernel/test/CMakeLists.txt                    |  16 +++
+ kernel/test/graph_param_rig.cpp               | 129 ++++++++++++++++++
+ 11 files changed, 521 insertions(+), 9 deletions(-)
+ create mode 100644 deploy_policy/dense_llm/families/callgraph_params.h
+ create mode 100644 kernel/test/graph_param_rig.cpp
+
+diff --git a/deploy_policy/dense_llm/families/callgraph_dsl.h b/deploy_policy/dense_llm/families/callgraph_dsl.h
+index e169aa3..6be81cb 100644
+--- a/deploy_policy/dense_llm/families/callgraph_dsl.h
++++ b/deploy_policy/dense_llm/families/callgraph_dsl.h
+@@ -18,7 +18,9 @@
+ //   * a shape (M/N)           — plane and weight slots only. Every matrix face
+ //                               comes from the loaded model through
+ //                               DenseLinearBinding; a graph carrying a number
+-//                               would be a second solver for it.
++//                               would be a second solver for it. An author who
++//                               really does depend on a config fact names it
++//                               with params() — the name, never its value.
+ //   * an op outside the family closure — refused at build time, opid in hand.
+ //
+ // The vocabulary is *aliased*, not re-typed: plane/weight slots come from
+@@ -31,6 +33,7 @@
+ #include <memory>
+ #include <stdexcept>
+ #include <string>
++#include <string_view>
+ #include <vector>
+ 
+ #include <kruntime/krt_op_id64.h>
+@@ -94,6 +97,7 @@ namespace detail {
+ struct Node {
+     KrtOpId64                  op = 0;  // 0 would be the loader's "unused slot"
+     std::vector<std::uint32_t> words;   // empty -> the node carries no bind line
++    std::vector<std::string>   params;  // config facts this node depends on, by name
+     std::string                note;    // author comment, emitted after '#'
+ };
+ 
+@@ -227,6 +231,30 @@ public:
+ 
+     Dag& op(Op op, const std::string& note = {}) { return this->op(id_of(op), note); }
+ 
++    // Declares the config facts the JUST-PUSHED node depends on, by name:
++    //   dag.linear(GateUp, X, GateUp, wGateUp).params({"width"});
++    // Names go into the text (`bind ... :width`); the loader resolves them
++    // against the deployment's param table and refuses an undeclared one. The
++    // value is never written here — that is config -> facts -> DenseGeom's job.
++    Dag& params(std::initializer_list<std::string_view> names)
++    {
++        if (t_.nodes.empty())
++            throw std::invalid_argument(g_.name_ + ": params() before any op; a param "
++                                        "belongs to a node, not to a template");
++        auto& node = t_.nodes.back();
++        for (const std::string_view n : names) {
++            const std::string name(n);
++            if (name.empty())
++                throw std::invalid_argument(g_.name_ + ": empty param name");
++            for (const std::string& have : node.params)
++                if (have == name)
++                    throw std::invalid_argument(g_.name_ + ": duplicate param '" + name +
++                                                "' on one node");
++            node.params.push_back(name);
++        }
++        return *this;
++    }
++
+ private:
+     static constexpr std::uint32_t kNoSlot = 0xffffffffu;
+ 
+@@ -364,6 +392,13 @@ inline void Graph::append_binds(std::string& out,
+         if (nd.words.empty()) continue;
+         out += "bind " + std::to_string(base + i);
+         for (const auto w : nd.words) out += " " + std::to_string(w);
++        if (!nd.params.empty()) {
++            // Names, never values: the loader resolves them against the
++            // deployment's param table (see graph_loader.h).
++            out += " :";
++            for (std::size_t pi = 0; pi < nd.params.size(); ++pi)
++                out += (pi == 0 ? "" : ",") + nd.params[pi];
++        }
+         if (!nd.note.empty()) out += "   # " + nd.note;
+         out += "\n";
+     }
+diff --git a/deploy_policy/dense_llm/families/callgraph_params.h b/deploy_policy/dense_llm/families/callgraph_params.h
+new file mode 100644
+index 0000000..030f437
+--- /dev/null
++++ b/deploy_policy/dense_llm/families/callgraph_params.h
+@@ -0,0 +1,100 @@
++// callgraph_params.h — the dense_llm deployment's named config facts.
++//
++// A graph may declare that a node depends on a config fact (`bind ... :width`),
++// but the name means nothing to the loader: the loader only asks "is this name
++// declared". This table is where a name becomes a fact, and there is exactly
++// one row per fact — the same discipline as one solver per derived width. Adding
++// a fact means adding a row here AND a solver below; adding only one of the two
++// is the drift this file exists to make impossible to miss.
++//
++// The values themselves are NOT stored here. They come from config -> facts ->
++// DenseGeom, and resolve() reads them through the caller's view, so a graph can
++// never carry a number and this table can never become a second solver.
++#pragma once
++
++#include <cstdint>
++#include <stdexcept>
++#include <string>
++
++#include <kruntime/krt_op_id64.h>
++#include <twist/fiber/graph_loader.h>
++
++namespace twist::dense::families::params {
++
++// Param ids are bit positions in ParsedGraph::param_mask. Public and stable:
++// a graph file names the string, the deployment names the id.
++enum ParamId : std::uint32_t {
++    kWidth   = 0,   // activation row width (hidden size)
++    kHeadDim = 1,   // attention head width (DenseGeom::head_dim)
++    kQkvW    = 2,   // q|k|v fused row width (DenseGeom::qkv_w)
++    kKvW     = 3,   // k|v cache row width (DenseGeom::kv_w)
++    kParamCount = 4,
++};
++
++// The names graphs write. Order must match ParamId.
++inline constexpr fiber::KrtParamName kParamNames[kParamCount] = {
++    {"width",   kWidth},
++    {"head_dim", kHeadDim},
++    {"qkv_w",   kQkvW},
++    {"kv_w",    kKvW},
++};
++
++inline constexpr fiber::KrtParamTable table() noexcept
++{
++    return fiber::KrtParamTable{kParamNames, kParamCount};
++}
++
++// What the client hands resolve(): the four facts, already solved by DenseGeom.
++// A field left 0 means "not available on this checkpoint", and resolve() refuses
++// it — a zero-filled fact is the most plausible-looking wrong number there is.
++struct Values {
++    std::uint32_t width    = 0;
++    std::uint32_t head_dim = 0;
++    std::uint32_t qkv_w    = 0;
++    std::uint32_t kv_w     = 0;
++};
++
++// One param id -> its value, or a refusal naming the fact. The refusal text is
++// the negative vector's expected message: it names WHICH fact was missing, not
++// merely that something was.
++inline std::uint32_t resolve(std::uint32_t id, const Values& v)
++{
++    switch (id) {
++    case kWidth:
++        if (v.width == 0) throw std::runtime_error("dense param 'width' is unsolved (0)");
++        return v.width;
++    case kHeadDim:
++        if (v.head_dim == 0) throw std::runtime_error("dense param 'head_dim' is unsolved (0)");
++        return v.head_dim;
++    case kQkvW:
++        if (v.qkv_w == 0) throw std::runtime_error("dense param 'qkv_w' is unsolved (0)");
++        return v.qkv_w;
++    case kKvW:
++        if (v.kv_w == 0) throw std::runtime_error("dense param 'kv_w' is unsolved (0)");
++        return v.kv_w;
++    default:
++        throw std::runtime_error("dense param id " + std::to_string(id) +
++                                 " has no solver; add a row to callgraph_params.h");
++    }
++}
++
++// Every bit a graph declares must resolve, or the graph is not loadable. Called
++// with the deployed geom in hand; returns the number of facts checked so the
++// caller can log "0 params" as a fact rather than assume it.
++inline std::size_t check_mask(std::uint32_t mask, const Values& v)
++{
++    std::size_t n = 0;
++    for (std::uint32_t id = 0; id < kParamCount; ++id)
++        if (mask & (1u << id)) {
++            (void)resolve(id, v);
++            ++n;
++        }
++    constexpr std::uint32_t kAll = (1u << kParamCount) - 1u;
++    if (mask & ~kAll)
++        throw std::runtime_error("graph declares param bit(s) 0x" +
++                                 std::to_string(mask & ~kAll) +
++                                 " that this deployment does not define");
++    return n;
++}
++
++} // namespace twist::dense::families::params
+diff --git a/deploy_policy/dense_llm/plugin/dense_resources.h b/deploy_policy/dense_llm/plugin/dense_resources.h
+index c3c6a6d..78d3e88 100644
+--- a/deploy_policy/dense_llm/plugin/dense_resources.h
++++ b/deploy_policy/dense_llm/plugin/dense_resources.h
+@@ -8,6 +8,7 @@
+ #include <contracts/supported_ops.h>
+ #include <contracts/bind_schema.h>
+ #include <families/attention_policies.h>
++#include <families/callgraph_params.h>
+ #include <fiber/graph_manager.h>
+ #include <twist/supply_contract.h>
+ #include <algorithm>
+@@ -204,8 +205,12 @@ private:
+         for (std::size_t gid = 0; gid < n; ++gid)
+             graph_paths_[gid] = resolve_graph_path(view, gid, dir, asset_root);
+         graph_count_ = n;
++        // The param table travels with every load: a graph that declares a
++        // config fact (`bind ... :head_dim`) is refused here if this deployment
++        // cannot name it, instead of loading with the dependency dropped.
++        const fiber::KrtParamTable params = families::params::table();
+         for (std::size_t gid = 0; gid < n; ++gid)
+-            graphs_.load(graph_paths_[gid], view.closure, view.closure_count);
++            graphs_.load(graph_paths_[gid], view.closure, view.closure_count, params);
+         require(graphs_.count() == n, "调用图序列不完整");
+     }
+ public:
+diff --git a/devtool/callgraph/README.md b/devtool/callgraph/README.md
+index f7a4d95..19f099f 100644
+--- a/devtool/callgraph/README.md
++++ b/devtool/callgraph/README.md
+@@ -27,3 +27,17 @@ add3 收尾，MLP 是 dense（up/down）而非门控（gate_up），两个 norm
+ 作者**写不出来**的东西（编译期就拒绝，或根本没有语法）：节点 id、
+ `edge_start/edge_count/preds`、bind 的 family 词、矩阵面 M/N、闭包外的 op、
+ 超过两个 template、词表外的 plane/weight 槽号。
++
++## 参数占位符：写名字，不写数
++
++一个节点真的依赖某个 config 事实时，用 `.params({"head_dim"})` 把**名字**写进
++bind 行：`bind 3 2 0 1 1 :head_dim,width`。名字由部署的 `KrtParamTable` 解析
++（dense_llm 的表在 `families/callgraph_params.h`），值仍然只从
++config → facts → DenseGeom 解一次。
++
++判据分两层：
++
++- 加载期（`kernel/test/graph_param_rig.cpp`）：已声明的名字接受；未声明的名字、
++  没有参数表的加载路径、写成数字（`:24`）、同节点重复，四种一律拒。
++- 生成期（`--selftest` 的 N6/P6）：同节点重复名字由 DSL 拒绝；发射出来的文本里
++  只有名字，没有任何数值伴随。
+diff --git a/devtool/callgraph/dense_graphs.cu b/devtool/callgraph/dense_graphs.cu
+index cc45bee..3af4577 100644
+--- a/devtool/callgraph/dense_graphs.cu
++++ b/devtool/callgraph/dense_graphs.cu
+@@ -294,6 +294,33 @@ int run_selftest()
+     // declared module domain is refused by the loader (not by the builder).
+     check(!parse_or_reason(good, family_named("gqa")).empty(),
+           "N5 the qk_norm chain does not parse against the gqa closure");
++
++    // N6: a node declares its config facts BY NAME, and the same name twice on
++    // one node is a mistake rather than a second declaration.
++    bool dup_refused = false;
++    try {
++        const Family& fam = family_named("gqa");
++        dsl::Graph g("dup_param", 0, "", fam.closure, fam.closure_count);
++        g.template_dag().linear(Op::Linear, dsl::X, dsl::Qkv, dsl::wQkv)
++            .params({"head_dim", "head_dim"});
++    } catch (const std::exception&) {
++        dup_refused = true;
++    }
++    check(dup_refused, "N6 a duplicate param on one node is refused");
++
++    // P6: a declared param reaches the text as a NAME, never a value, and the
++    // loader refuses it when the deployment's table does not know the name.
++    {
++        const Family& fam = family_named("gqa");
++        dsl::Graph g("named_param", 0, "", fam.closure, fam.closure_count);
++        g.template_dag().linear(Op::Linear, dsl::X, dsl::Qkv, dsl::wQkv)
++            .params({"head_dim"});
++        const std::string text = g.text();
++        check(text.find(" :head_dim") != std::string::npos,
++              "P6 a param is emitted as a name");
++        check(text.find(" 128") == std::string::npos,
++              "P6b no value is emitted beside the name");
++    }
+     return failures == 0 ? 0 : 1;
+ }
+ 
+diff --git a/kernel/fiber/graph_loader.cpp b/kernel/fiber/graph_loader.cpp
+index 9ac4b9f..7f7ad01 100644
+--- a/kernel/fiber/graph_loader.cpp
++++ b/kernel/fiber/graph_loader.cpp
+@@ -52,9 +52,12 @@ bool op_in_closure(KrtOpId64 id, const KrtOpId64* supported, std::size_t n)
+ 
+ } // namespace
+ 
+-bool GraphLoaderParse(const std::string& path,
+-                      const KrtOpId64* supported, std::size_t n_ops,
+-                      ParsedGraph& out, std::string& err)
++namespace {
++
++bool parse_graph(const std::string& path,
++                 const KrtOpId64* supported, std::size_t n_ops,
++                 const KrtParamTable* params,
++                 ParsedGraph& out, std::string& err)
+ {
+     std::ifstream f(path);
+     if (!f) return fail(path, "cannot open file", err);
+@@ -189,9 +192,44 @@ bool GraphLoaderParse(const std::string& path,
+             if (!(is >> node_v) || node_v >= KRT_DAG_MAX_NODES)
+                 return fail(path, "line " + std::to_string(line_no) +
+                             ": bad bind node", err);
++            // Words and the optional param clause are separated by ':', so
++            // the word loop stops there instead of consuming the names as
++            // numbers (a name is not a number: that IS the contract).
+             std::vector<std::uint32_t> words;
+-            unsigned long long w = 0;
+-            while (is >> w) {
++            std::vector<std::string> names;
++            std::string tok;
++            bool in_params = false;
++            while (is >> tok) {
++                if (!in_params && tok[0] == ':') {
++                    in_params = true;
++                    tok.erase(0, 1);           // the ':' itself is the separator
++                    if (tok.empty()) continue;
++                }
++                if (in_params) {
++                    // Comma list; a name may not be empty (a trailing comma is
++                    // accepted, a double comma is not).
++                    std::size_t start = 0;
++                    while (start <= tok.size()) {
++                        const std::size_t comma = tok.find(',', start);
++                        const std::string name = tok.substr(
++                            start, comma == std::string::npos ? std::string::npos
++                                                              : comma - start);
++                        if (name.empty())
++                            return fail(path, "line " + std::to_string(line_no) +
++                                        ": empty param name in '" + tok + "'", err);
++                        names.push_back(name);
++                        if (comma == std::string::npos) break;
++                        start = comma + 1;
++                    }
++                    continue;
++                }
++                unsigned long long w = 0;
++                for (const char c : tok) {
++                    if (c < '0' || c > '9')
++                        return fail(path, "line " + std::to_string(line_no) +
++                                    ": bad bind word '" + tok + "'", err);
++                    w = w * 10ull + static_cast<unsigned long long>(c - '0');
++                }
+                 if (w > 0xFFFFFFFFull)
+                     return fail(path, "line " + std::to_string(line_no) +
+                                 ": bad bind word", err);
+@@ -207,6 +245,33 @@ bool GraphLoaderParse(const std::string& path,
+                 return fail(path, "line " + std::to_string(line_no) +
+                             ": duplicate bind for node " +
+                             std::to_string(node_v), err);
++            // ── param clause ──
++            // Names are resolved here or the graph is refused: a dependency the
++            // deployment cannot name is a dependency it cannot supply.
++            if (!names.empty()) {
++                if (params == nullptr || params->empty())
++                    return fail(path, "line " + std::to_string(line_no) +
++                                ": graph declares params ('" + line + "') but this "
++                                "load path supplied no param table", err);
++                std::uint32_t mask = 0;
++                for (const std::string& n : names) {
++                    const int id = params->find(n);
++                    if (id < 0)
++                        return fail(path, "line " + std::to_string(line_no) +
++                                    ": undeclared param '" + n + "' (the deployment's "
++                                    "param table does not name it)", err);
++                    if (id > 31)
++                        return fail(path, "line " + std::to_string(line_no) +
++                                    ": param id " + std::to_string(id) +
++                                    " exceeds the 32 bits of param_mask", err);
++                    const std::uint32_t bit = 1u << id;
++                    if (mask & bit)
++                        return fail(path, "line " + std::to_string(line_no) +
++                                    ": duplicate param '" + n + "'", err);
++                    mask |= bit;
++                }
++                g.param_mask[cur][node_v] = mask;
++            }
+             (void)ct;  // ct is used above for node table, not here
+             g.bindings[cur][node_v] = std::move(words);
+         } else if (kw == "edge") {
+@@ -305,12 +370,29 @@ bool GraphLoaderParse(const std::string& path,
+     return true;
+ }
+ 
++} // namespace
++
++bool GraphLoaderParse(const std::string& path,
++                      const KrtOpId64* supported, std::size_t n_ops,
++                      ParsedGraph& out, std::string& err)
++{
++    return parse_graph(path, supported, n_ops, nullptr, out, err);
++}
++
++bool GraphLoaderParse(const std::string& path,
++                      const KrtOpId64* supported, std::size_t n_ops,
++                      const KrtParamTable& params,
++                      ParsedGraph& out, std::string& err)
++{
++    return parse_graph(path, supported, n_ops, &params, out, err);
++}
++
+ // Inspection overload: parse WITHOUT a deployment closure (devtool DOT
+ // exporter). Production paths always use the closure overload above.
+ bool GraphLoaderParse(const std::string& path,
+                       ParsedGraph& out, std::string& err)
+ {
+-    return GraphLoaderParse(path, nullptr, 0, out, err);
++    return parse_graph(path, nullptr, 0, nullptr, out, err);
+ }
+ 
+ } // namespace twist::fiber
+diff --git a/kernel/fiber/graph_loader.h b/kernel/fiber/graph_loader.h
+index b798127..51a9136 100644
+--- a/kernel/fiber/graph_loader.h
++++ b/kernel/fiber/graph_loader.h
+@@ -10,7 +10,9 @@
+ //   entry <node>            entry node id
+ //   exit  <node>            exit node id
+ //   node <id> <op_id64 hex> <payload_size> <edge_start> <edge_count> <preds>
+-//   bind <node> <family u32> <words...>   per-node binding record words
++//   bind <node> <family u32> <words...> [ : <param>[,<param>...] ]
++//                                    per-node binding record words, plus the
++//                                    named facts this node depends on
+ //                                    (graph-as-data, decoupling Phase 1)
+ //   module <domain> [name]  module dependency: the domain byte of the
+ //                                    private module this graph's private
+@@ -55,6 +57,21 @@
+ // words and uploads resolved records (dense_llm's linear binding is
+ // the first consumer).
+ //
++// param clause (append, 2026-12-29): a bind line may end with ':' and a
++// comma-separated list of PARAMETER NAMES — the config facts this node's
++// geometry depends on, e.g. `bind 3 2 0 1 5 :head_dim,kv_lora`. They are
++// NAMES, never values: a graph that carried the number would be a second
++// solver beside config -> facts -> DenseGeom, and the two would drift with
++// nobody able to say which one a run used. The loader stays
++// vocabulary-free by resolving names through a table the DEPLOYMENT supplies
++// (KrtParamTable): an unknown name is rejected with the name in the error,
++// and a graph that declares params on a load path with no table is rejected
++// rather than silently ignored — an undeclared dependency cannot be resolved
++// at load time, the same ruling the module line already follows.
++// The resolved bits land in ParsedGraph::param_mask[template][node]; the
++// deployment client turns each bit into the config value and refuses a graph
++// whose facts cannot supply it.
++//
+ // Closure contract: every node op's FAMILY (opid, [63:32]) must appear
+ // in the deployment's supported-op table, or the graph is rejected WITH
+ // the offending op identity in the error string. Namespace bits are not
+@@ -74,6 +91,32 @@
+ 
+ namespace twist::fiber {
+ 
++// One named config fact a graph may depend on. The name is what graphs say;
++// the id is its bit in ParsedGraph::param_mask (0..31). The deployment owns
++// the table: the loader never learns what a name means, only whether it is
++// declared.
++struct KrtParamName {
++    const char*   name;
++    std::uint32_t id;
++};
++
++struct KrtParamTable {
++    const KrtParamName* rows  = nullptr;
++    std::size_t         count = 0;
++
++    bool empty() const noexcept { return rows == nullptr || count == 0; }
++
++    // -1 = not declared. The loader reports the name, the deployment owner of
++    // the table fixes the table (one place to add a fact, like one place to
++    // solve it).
++    int find(const std::string& name) const noexcept
++    {
++        for (std::size_t i = 0; i < count; ++i)
++            if (name == rows[i].name) return static_cast<int>(rows[i].id);
++        return -1;
++    }
++};
++
+ struct ParsedGraph {
+     // No id: identity is positional (see the format note above).
+     // GraphManager assigns the step number in load order.
+@@ -104,6 +147,13 @@ struct ParsedGraph {
+     // migration without breaking v1 graph files.
+     std::vector<std::uint32_t> bindings[KRT_PROGRAM_MAX_TEMPLATES][KRT_DAG_MAX_NODES];
+ 
++    // Named config facts each node depends on, as a bit mask over the
++    // deployment's KrtParamTable ids (bit i = param id i). Empty = the node
++    // needs no config fact beyond its slots. Loader guarantees: a name was
++    // resolved against the supplied table, ids are < 32, no duplicate name on
++    // one node.
++    std::uint32_t param_mask[KRT_PROGRAM_MAX_TEMPLATES][KRT_DAG_MAX_NODES] = {};
++
+     // Convenience: first template (backward compat for single-template
+     // deployments — dense_llm / wavetable never touch templates[1]).
+     const KrtDagTemplate& tpl() const { return templates[0]; }
+@@ -117,6 +167,15 @@ bool GraphLoaderParse(const std::string& path,
+                       const KrtOpId64* supported, std::size_t n_ops,
+                       ParsedGraph& out, std::string& err);
+ 
++// Closure + deployment param table. This is the production signature for a
++// deployment whose graphs declare params: the table is what turns a name into
++// a checkable dependency. Passing the 4-argument overload above instead is
++// only correct for graphs with no param clause.
++bool GraphLoaderParse(const std::string& path,
++                      const KrtOpId64* supported, std::size_t n_ops,
++                      const KrtParamTable& params,
++                      ParsedGraph& out, std::string& err);
++
+ // Inspection overload (devtool DOT exporter, design §7.1): structural
+ // parse WITHOUT the deployment closure. Production paths must use the
+ // closure overload above.
+diff --git a/kernel/fiber/graph_manager.h b/kernel/fiber/graph_manager.h
+index 8fda2ca..aeb3089 100644
+--- a/kernel/fiber/graph_manager.h
++++ b/kernel/fiber/graph_manager.h
+@@ -35,6 +35,21 @@ public:
+     std::uint32_t load(const std::string& path,
+                        const KrtOpId64* supported_ops, std::size_t n_ops);
+ 
++    // Same, plus the deployment's param table. Graphs that declare params
++    // (`bind ... :head_dim`) MUST come through here: the 3-argument overload
++    // supplies no table and therefore refuses a graph with a param clause,
++    // instead of loading it with the dependency silently dropped.
++    std::uint32_t load(const std::string& path,
++                       const KrtOpId64* supported_ops, std::size_t n_ops,
++                       const KrtParamTable& params);
++
++    // Named config facts one node declared, as the mask ParsedGraph carries.
++    // Empty when the step/node is absent or the node declared none -- callers
++    // that need "none" to be distinguishable from "absent" check host_template()
++    // first.
++    std::uint32_t node_param_mask(std::uint32_t step, std::uint32_t template_idx,
++                                  std::uint32_t node) const;
++
+     // step -> handle; kGraphHandleNone when absent (step not loaded).
+     std::uint32_t resolve(std::uint32_t step) const;
+ 
+diff --git a/kernel/fiber/host/graph_manager_host.cpp b/kernel/fiber/host/graph_manager_host.cpp
+index 4bf70df..a849b3d 100644
+--- a/kernel/fiber/host/graph_manager_host.cpp
++++ b/kernel/fiber/host/graph_manager_host.cpp
+@@ -82,6 +82,36 @@ std::uint32_t GraphManager::load(const std::string& path,
+     return step;
+ }
+ 
++std::uint32_t GraphManager::load(const std::string& path,
++                                 const KrtOpId64* supported_ops,
++                                 std::size_t n_ops,
++                                 const KrtParamTable& params)
++{
++    const auto it = by_path_.find(path);
++    if (it != by_path_.end())
++        return it->second;
++
++    ParsedGraph parsed;
++    std::string err;
++    if (!GraphLoaderParse(path, supported_ops, n_ops, params, parsed, err))
++        throw std::runtime_error(err);
++
++    const std::uint32_t step = static_cast<std::uint32_t>(steps_.size());
++    steps_.push_back(Entry{kHostHandleBit | step, std::move(parsed)});
++    by_path_.emplace(path, step);
++    return step;
++}
++
++std::uint32_t GraphManager::node_param_mask(std::uint32_t step,
++                                            std::uint32_t template_idx,
++                                            std::uint32_t node) const
++{
++    if (step >= steps_.size()) return 0u;
++    const ParsedGraph& g = steps_[step].parsed;
++    if (template_idx >= g.num_templates || node >= KRT_DAG_MAX_NODES) return 0u;
++    return g.param_mask[template_idx][node];
++}
++
+ std::uint32_t GraphManager::resolve(std::uint32_t step) const
+ {
+     return (step < steps_.size()) ? steps_[step].handle : kGraphHandleNone;
+diff --git a/kernel/test/CMakeLists.txt b/kernel/test/CMakeLists.txt
+index e13756c..e0017f1 100644
+--- a/kernel/test/CMakeLists.txt
++++ b/kernel/test/CMakeLists.txt
+@@ -1041,3 +1041,19 @@ endforeach()
+ # those assets live under the policy asset root <build>/lib/dense_llm.
+ set_tests_properties(twist_host_walk_real_rig twist_dense_a_image PROPERTIES
+     WORKING_DIRECTORY "${CMAKE_BINARY_DIR}/lib/dense_llm")
++
++# ── 图参数子句（bind ... :name）rig ─────────────────────────────────────────
++# host-only：只要 graph_loader.cpp 和纯数据头，不碰 CUDA 也不碰 deployment。
++# 判据是 5 条向量——1 条接受 + 4 条必须拒绝；只接受的话，一个"忽略子句"的
++# 解析器也能全过。
++add_executable(twist_graph_param_rig
++    ${CMAKE_CURRENT_SOURCE_DIR}/graph_param_rig.cpp
++    ${CMAKE_CURRENT_SOURCE_DIR}/../fiber/graph_loader.cpp)
++target_include_directories(twist_graph_param_rig PRIVATE
++    ${CMAKE_CURRENT_SOURCE_DIR}/..
++    ${CMAKE_CURRENT_SOURCE_DIR}/../../sdk/include)
++target_compile_features(twist_graph_param_rig PRIVATE cxx_std_20)
++if(MSVC)
++    target_compile_options(twist_graph_param_rig PRIVATE /utf-8 /W4 /WX)
++endif()
++add_test(NAME twist_graph_param_rig COMMAND twist_graph_param_rig)
+diff --git a/kernel/test/graph_param_rig.cpp b/kernel/test/graph_param_rig.cpp
+new file mode 100644
+index 0000000..1f0b806
+--- /dev/null
++++ b/kernel/test/graph_param_rig.cpp
+@@ -0,0 +1,129 @@
++// graph_param_rig — a bind line may name its config facts; nothing else may.
++//
++// Five vectors, four of them refusals. The acceptances alone would prove almost
++// nothing (a parser that ignores the clause passes them), so the refusals are
++// the judgment: an undeclared name, a param with no table, a NUMBER written
++// where a name belongs, and a duplicate on one node.
++//
++//   P1 accept   `:head_dim` with the deployment table   -> mask bit 1, load path ok
++//   N1 refuse   `:kv_lora`  not in the table            -> "undeclared param"
++//   N2 refuse   `:head_dim` with no table on the path    -> "no param table"
++//   N3 refuse   `:24`       a value, not a name         -> "undeclared param '24'"
++//   N4 refuse   `:head_dim,head_dim` duplicate          -> "duplicate param"
++//
++// Host-only: compiles without CUDA, links nothing.
++#include <cstdio>
++#include <cstdlib>
++#include <string>
++#include <vector>
++
++#include <kruntime/krt_op_id64.h>
++#include <fiber/graph_loader.h>
++
++namespace {
++
++using twist::fiber::GraphLoaderParse;
++using twist::fiber::KrtParamName;
++using twist::fiber::KrtParamTable;
++using twist::fiber::ParsedGraph;
++
++constexpr std::uint32_t kLinearFamily = 2;
++constexpr KrtOpId64 kLinearId = 0x0000000200000003ull;   // family 2 | ns 0 | bf16
++
++const KrtOpId64 kClosure[] = {kLinearId};
++
++constexpr KrtParamName kNames[] = {
++    {"head_dim", 1},
++    {"width",    0},
++};
++const KrtParamTable kTable{kNames, 2};
++
++std::string graph_text(const std::string& clause)
++{
++    std::string t;
++    t += "twist-graph v1\n";
++    t += "name param_rig\n";
++    t += "entry 0\n";
++    t += "exit 0\n";
++    t += "node 0 0x0000000200000003 0 0 0 0\n";
++    t += "bind 0 2 0 1 2" + clause + "\n";
++    t += "topo 0\n";
++    return t;
++}
++
++std::string write_tmp(const char* tag, const std::string& text)
++{
++    const std::string path = std::string("/tmp/graph_param_rig_") + tag + ".graph";
++    std::FILE* f = std::fopen(path.c_str(), "wb");
++    if (f == nullptr) {
++        std::perror("fopen");
++        std::exit(2);
++    }
++    std::fwrite(text.data(), 1, text.size(), f);
++    std::fclose(f);
++    return path;
++}
++
++int failures = 0;
++
++void expect(bool ok, const char* what, const std::string& why)
++{
++    if (ok) {
++        std::printf("[ok]   %s\n", what);
++    } else {
++        std::printf("[FAIL] %s -- %s\n", what, why.c_str());
++        ++failures;
++    }
++}
++
++void expect_refuse(const char* what, const std::string& text, bool with_table,
++                   const char* must_contain)
++{
++    const std::string path = write_tmp(what, text);
++    ParsedGraph g;
++    std::string err;
++    bool ok = false;
++    if (with_table)
++        ok = GraphLoaderParse(path, kClosure, 1, kTable, g, err);
++    else
++        ok = GraphLoaderParse(path, kClosure, 1, g, err);
++    const bool named = err.find(must_contain) != std::string::npos;
++    expect(!ok && named, what, ok ? "accepted an invalid graph" : ("wrong reason: " + err));
++}
++
++} // namespace
++
++int main()
++{
++    std::printf("=== graph param rig (host only) ===\n");
++
++    {   // P1: a declared name resolves into the mask
++        const std::string path = write_tmp("p1", graph_text(" :head_dim"));
++        ParsedGraph g;
++        std::string err;
++        const bool ok = GraphLoaderParse(path, kClosure, 1, kTable, g, err);
++        expect(ok, "P1 accept declared param", err);
++        if (ok)
++            expect(g.param_mask[0][0] == (1u << 1), "P1 mask bit",
++                   "mask " + std::to_string(g.param_mask[0][0]) + " != 2");
++        // and the same file must be refused on the table-less path
++        ParsedGraph g2;
++        std::string err2;
++        const bool ok2 = GraphLoaderParse(path, kClosure, 1, g2, err2);
++        expect(!ok2 && err2.find("no param table") != std::string::npos,
++               "P1b refuse same graph without a table", err2);
++    }
++
++    expect_refuse("N1 undeclared name", graph_text(" :kv_lora"), true, "undeclared param");
++    expect_refuse("N2 no table on path", graph_text(" :head_dim"), false, "no param table");
++    expect_refuse("N3 value instead of name", graph_text(" :24"), true, "undeclared param");
++    expect_refuse("N4 duplicate name", graph_text(" :head_dim,head_dim"), true,
++                  "duplicate param");
++
++    if (failures == 0) {
++        std::printf("graph param rig: PASS\n");
++    } else {
++        std::printf("graph param rig: FAIL (%d)\n", failures);
++    }
++    return failures == 0 ? 0 : 1;
++}
+-- 
+2.34.1
+
