@@ -63,3 +63,32 @@ DSL 回归：twist_callgraph_gen --check 28/28（14 parses + 14 token-identical�
   GraphManager::load 新增带表重载；三参重载对 param 图报错，不静默丢依赖
 未覆盖（需在有设备的机器上判）：带表加载后的 kernel 实跑；param_mask 的
   set_node_param_mask 在真实 recorder 上的 end-to-end。
+
+=== 0006 图里声明配置事实 + 跨 checkpoint 覆盖判据（基线 27a70e0）===
+git am 顺序：0006 单独落（0001–0005 已不在远端，见下）
+ 远端 twist-op-race 在 2026-12-29 当天被改写两次：先到 27a70e0（一族一目录、席位改族、
+ 子族统一 families），随后 ls-remote 又回到 8ee8a51。检查 27a70e0 的树：graph_loader.h
+ 没有 param 子句、families/callgraph_params.h 不存在、devtool/callgraph 整目录消失
+ ——0003/0004/0005 连内容都不在了，不只是提交。因此 0006 在 27a70e0 上重做，并推成
+ 独立分支 param-claims（没有 force push，没有覆盖 twist-op-race）。
+格式：图里只写名字
+  param <node> <name>[,<name>...]
+  为什么不挂 bind：bind 词是 deployment 私有槽表，且真正读几何的节点（rope/
+  attention_core/store_kvcache）没有绑定记录；挂 bind 等于绑到一张无关的表。
+依赖表（families/callgraph_params.h，每行标出处）：
+  FUSED_ADD_RMSNORM -> width            (dense_host_plane.cu:1035)
+  ROPE              -> head_dim,qkv_w,q_heads,kv_heads (1237-1249)
+  STORE_KVCACHE     -> head_dim,qkv_w,kv_w,q_heads     (1286-1300)
+  ATTENTION_CORE    -> head_dim,qkv_w,kv_w,q_heads,kv_heads (1334-1338 + 1/sqrt(d))
+  LINEAR / SILU_AND_MUL -> 无（矩阵面来自 slab）
+覆盖判据（families/param_coverage.h，加载期与 rig 同一份代码）：
+  policy 打 kAttentionPolicyServesManyWidths 时，读几何的节点必须声明，缺一个点名拒；
+  head_dim_256 不设此位（单几何族），图保持沉默，判据不许误伤它。
+实测（本机无 GPU，host-only）：
+  twist_graph_param_rig 11/11 PASS（P1/P1b/P2/P3/P4/P5/P6/P6b/P6c + N1..N8）
+  --coverage：6 个跨 checkpoint 族全干净（gqa/qk_norm/softcap/sliding_window/
+    query_pre_attn_scalar/gpt_neox），head_dim_256 作为对照不触发（12 个沉默节点）
+  --audit：14 张图、58 个读几何节点；补声明前 58 个全缺，补后只剩 head_dim_256 的 12 个
+资产：12 张图补 58 条 param 行；5 个 policy 打 flag；head_dim_256 明写故意不设
+未覆盖：MLA 的 latent 宽度不在 DenseGeom（qkv_w/kv_w 是 GQA 算术），mla 族要自己的
+  name->id 行（kv_lora_rank / qk_rope_dim）与成对 solver，本补丁把表留成"属族"的形态。

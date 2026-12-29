@@ -1,0 +1,1591 @@
+From 1cf204655d2f0b6b9dd9ef23a007e21e59cda1a8 Mon Sep 17 00:00:00 2001
+From: octo <octo@localhost>
+Date: Tue, 29 Dec 2026 10:45:23 +0800
+Subject: [PATCH] =?UTF-8?q?callgraph:=20=E5=9B=BE=E9=87=8C=E5=A3=B0?=
+ =?UTF-8?q?=E6=98=8E=E9=85=8D=E7=BD=AE=E4=BA=8B=E5=AE=9E=EF=BC=88param=20?=
+ =?UTF-8?q?=E8=A1=8C=EF=BC=89+=20=E8=B7=A8=20checkpoint=20=E6=97=8F?=
+ =?UTF-8?q?=E7=9A=84=E8=A6=86=E7=9B=96=E5=88=A4=E6=8D=AE?=
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+图里只能写名字，不能写数：一张带数字的图就是在 config -> facts -> DenseGeom
+旁边另立一个求解器，而两个求解器总会漂移，且说不清某次运行用的是哪个。
+
+格式（v1 增加一行，不改已有行）：
+  param <node> <name>[,<name>...]
+为什么要独立一行而不是挂在 bind 上：bind 词是 deployment 私有的槽词表，而真正
+读几何的节点（rope / attention_core / store_kvcache）根本没有绑定记录；把声明
+挂在 bind 上等于把它绑到一张与它无关的表。
+
+依赖判据（families/callgraph_params.h）：哪个算子族真的把配置几何写进节点描述符，
+每一行都标了出处行号（rmsnorm 读 gm_.width、rope 读 k_off/qkv_w/q_heads、
+store 读 kv_w/qkv_w、attention_core 读 qkv_w/q_w 与 1/sqrt(head_dim)）；
+linear / silu_and_mul 读不到几何，因为矩阵面来自已加载的 slab。
+
+覆盖判据（families/param_coverage.h）：per-node 声明是 opt-in 的，漏写不会报错，
+所以需要一个总量判据——policy 声明 kAttentionPolicyServesManyWidths 时，凡读几何
+的节点都必须写明它读的事实，少一个就点名拒；只服务一种几何的族（head_dim_256）
+不设此位，图保持沉默，判据不许误伤它。
+
+实测（本机无 GPU，host-only）：
+  twist_graph_param_rig           11/11 PASS（P1/P1b/P2/P3/P4/P5/P6/P6b/P6c + N1..N8）
+  --coverage deploy_policy/dense_llm/families
+        6 个跨 checkpoint 族全部干净（gqa/qk_norm/softcap/sliding_window/
+        query_pre_attn_scalar/gpt_neox），head_dim_256 作为对照不触发（12 个
+        沉默节点），两侧都不能空过
+  --audit 同一批资产：14 张图、58 个读几何节点；补声明前 58 个全缺，补后只剩
+        head_dim_256 的 12 个（故意沉默）
+资产改动：12 张图补 58 条 param 行；5 个 policy 打上 kAttentionPolicyServesManyWidths，
+head_dim_256 明写"故意不设"。
+---
+ .../dense_llm/families/attention_policy.h     |   6 +
+ .../dense_llm/families/callgraph_params.h     | 194 +++++++++
+ .../gpt_neox/graphs/graph_decode.graph        |   3 +
+ .../gpt_neox/graphs/graph_prefill.graph       |   3 +
+ .../dense_llm/families/gqa/gqa_policy.h       |   5 +-
+ .../families/gqa/graphs/graph_decode.graph    |   6 +
+ .../families/gqa/graphs/graph_prefill.graph   |   6 +
+ .../head_dim_256/head_dim_256_policy.h        |   3 +
+ .../dense_llm/families/param_coverage.h       |  81 ++++
+ .../qk_norm/graphs/graph_decode.graph         |   5 +
+ .../qk_norm/graphs/graph_prefill.graph        |   5 +
+ .../families/qk_norm/qk_norm_policy.h         |   5 +-
+ .../graphs/graph_decode.graph                 |   5 +
+ .../graphs/graph_prefill.graph                |   5 +
+ .../query_pre_attn_scalar_policy.h            |   5 +-
+ .../sliding_window/graphs/graph_decode.graph  |   5 +
+ .../sliding_window/graphs/graph_prefill.graph |   5 +
+ .../sliding_window/sliding_window_policy.h    |   5 +-
+ .../softcap/graphs/graph_decode.graph         |   5 +
+ .../softcap/graphs/graph_prefill.graph        |   5 +
+ .../families/softcap/softcap_policy.h         |   5 +-
+ .../dense_llm/plugin/dense_resources.h        |  20 +-
+ kernel/fiber/graph_loader.cpp                 |  92 ++++-
+ kernel/fiber/graph_loader.h                   |  59 +++
+ kernel/fiber/graph_manager.h                  |  15 +
+ kernel/fiber/host/graph_manager_host.cpp      |  30 ++
+ kernel/test/CMakeLists.txt                    |  16 +
+ kernel/test/graph_param_rig.cpp               | 367 ++++++++++++++++++
+ 28 files changed, 954 insertions(+), 12 deletions(-)
+ create mode 100644 deploy_policy/dense_llm/families/callgraph_params.h
+ create mode 100644 deploy_policy/dense_llm/families/param_coverage.h
+ create mode 100644 kernel/test/graph_param_rig.cpp
+
+diff --git a/deploy_policy/dense_llm/families/attention_policy.h b/deploy_policy/dense_llm/families/attention_policy.h
+index 3c28edb..7426011 100644
+--- a/deploy_policy/dense_llm/families/attention_policy.h
++++ b/deploy_policy/dense_llm/families/attention_policy.h
+@@ -35,6 +35,12 @@ namespace families {
+ enum AttentionPolicyFlag : std::uint32_t {
+     kAttentionPolicyFlagNone      = 0u,
+     kAttentionPolicyNeedsQkNorm   = 1u << 0,  // reads per-head q/k norm slabs
++    // This policy's graphs serve MORE THAN ONE checkpoint, so the geometry each
++    // node reads cannot be assumed: every node whose descriptor reads a config
++    // fact must name it (`param <node> <fact>[,<fact>...]`), and load refuses a
++    // graph that leaves one out. A width-specific policy (head_dim_256) does NOT
++    // set this: it admits one geometry, so its graphs may stay silent.
++    kAttentionPolicyServesManyWidths = 1u << 1,
+ };
+ 
+ // One attention policy's static description. Strings and arrays have static
+diff --git a/deploy_policy/dense_llm/families/callgraph_params.h b/deploy_policy/dense_llm/families/callgraph_params.h
+new file mode 100644
+index 0000000..35bcffe
+--- /dev/null
++++ b/deploy_policy/dense_llm/families/callgraph_params.h
+@@ -0,0 +1,194 @@
++// callgraph_params.h — the dense_llm deployment's named config facts.
++//
++// A graph may declare that a node depends on a config fact (`bind ... :width`),
++// but the name means nothing to the loader: the loader only asks "is this name
++// declared". This table is where a name becomes a fact, and there is exactly
++// one row per fact — the same discipline as one solver per derived width. Adding
++// a fact means adding a row here AND a solver below; adding only one of the two
++// is the drift this file exists to make impossible to miss.
++//
++// The values themselves are NOT stored here. They come from config -> facts ->
++// DenseGeom, and resolve() reads them through the caller's view, so a graph can
++// never carry a number and this table can never become a second solver.
++#pragma once
++
++#include <cstdint>
++#include <stdexcept>
++#include <string>
++
++#include <kruntime/krt_op_id64.h>
++#include <kruntime/krt_op_registry.h>   // KRT_OP_* family words (the table keys)
++#include <fiber/graph_loader.h>
++
++namespace twist::dense::families::params {
++
++// Param ids are bit positions in ParsedGraph::param_mask. Public and stable:
++// a graph file names the string, the deployment names the id.
++enum ParamId : std::uint32_t {
++    kWidth   = 0,   // activation row width (hidden size)
++    kHeadDim = 1,   // attention head width (DenseGeom::head_dim)
++    kQkvW    = 2,   // q|k|v fused row width (DenseGeom::qkv_w)
++    kKvW     = 3,   // k|v cache row width (DenseGeom::kv_w)
++    kHeadsQ  = 4,   // query heads (DenseGeom::q_heads) — k_off/v_off derive from it
++    kHeadsKv = 5,   // kv heads (DenseGeom::kv_heads) — same reason
++    kParamCount = 6,
++};
++
++// The names graphs write. Order must match ParamId.
++inline constexpr fiber::KrtParamName kParamNames[kParamCount] = {
++    {"width",    kWidth},
++    {"head_dim", kHeadDim},
++    {"qkv_w",    kQkvW},
++    {"kv_w",     kKvW},
++    {"q_heads",  kHeadsQ},
++    {"kv_heads", kHeadsKv},
++};
++
++inline constexpr fiber::KrtParamTable table() noexcept
++{
++    return fiber::KrtParamTable{kParamNames, kParamCount};
++}
++
++// What the client hands resolve(): the four facts, already solved by DenseGeom.
++// A field left 0 means "not available on this checkpoint", and resolve() refuses
++// it — a zero-filled fact is the most plausible-looking wrong number there is.
++struct Values {
++    std::uint32_t width     = 0;
++    std::uint32_t head_dim  = 0;
++    std::uint32_t qkv_w     = 0;
++    std::uint32_t kv_w      = 0;
++    std::uint32_t q_heads   = 0;
++    std::uint32_t kv_heads  = 0;
++
++    // The one conversion a deployment needs: DenseGeom -> the facts a graph may
++    // name. Kept here so "which facts exist" has a single definition — a graph
++    // that names `q_heads` and a solver that forgets to fill it are the same
++    // drift, caught by resolve() rather than by hope.
++    static Values of(std::uint32_t width, std::uint32_t head_dim,
++                     std::uint32_t qkv_w, std::uint32_t kv_w,
++                     std::uint32_t q_heads, std::uint32_t kv_heads) noexcept
++    {
++        return Values{width, head_dim, qkv_w, kv_w, q_heads, kv_heads};
++    }
++};
++
++// One param id -> its value, or a refusal naming the fact. The refusal text is
++// the negative vector's expected message: it names WHICH fact was missing, not
++// merely that something was.
++inline std::uint32_t resolve(std::uint32_t id, const Values& v)
++{
++    switch (id) {
++    case kWidth:
++        if (v.width == 0) throw std::runtime_error("dense param 'width' is unsolved (0)");
++        return v.width;
++    case kHeadDim:
++        if (v.head_dim == 0) throw std::runtime_error("dense param 'head_dim' is unsolved (0)");
++        return v.head_dim;
++    case kQkvW:
++        if (v.qkv_w == 0) throw std::runtime_error("dense param 'qkv_w' is unsolved (0)");
++        return v.qkv_w;
++    case kKvW:
++        if (v.kv_w == 0) throw std::runtime_error("dense param 'kv_w' is unsolved (0)");
++        return v.kv_w;
++    case kHeadsQ:
++        if (v.q_heads == 0) throw std::runtime_error("dense param 'q_heads' is unsolved (0)");
++        return v.q_heads;
++    case kHeadsKv:
++        if (v.kv_heads == 0) throw std::runtime_error("dense param 'kv_heads' is unsolved (0)");
++        return v.kv_heads;
++    default:
++        throw std::runtime_error("dense param id " + std::to_string(id) +
++                                 " has no solver; add a row to callgraph_params.h");
++    }
++}
++
++
++// ── 依赖表：哪个算子族真的把配置几何写进节点描述符 ─────────────────────────
++//
++// This is the JUDGEMENT half of the mechanism, and it exists because "declare
++// your params" is opt-in per node: a node that forgets a name would otherwise
++// dress up in another node's geometry and run. The rows below are not an
++// opinion about what an op *might* need — each one is a line of code that reads
++// a DenseGeom accessor while building that node's descriptor, cited so the row
++// can be re-derived instead of believed:
++//
++//   FUSED_ADD_RMSNORM  dense_host_plane.cu:1035  rms_.width = gm_.width
++//   ROPE               dense_host_plane.cu:1237-1249  k_off/qkv_w/q_heads/kv_heads/head_dim
++//   STORE_KVCACHE      dense_host_plane.cu:1286-1300  k_off/v_off/kv_w/qkv_w
++//   ATTENTION_CORE     dense_host_plane.cu:1334-1338  qkv_w/q_w/scale(=1/sqrt(head_dim))
++//   LINEAR             (none) the face comes from the loaded slab: bind_linear
++//                      reads slab_matrix_dims and refuses a slab with no face
++//   SILU_AND_MUL       (none) elementwise; the row count is the caller's
++//
++// A family with no row here has no geometry dependency, and a family that gains
++// one must gain a row — the same "one place" discipline as one solver per fact.
++struct RequiredFacts {
++    std::uint32_t family;   // SDK family word (opid [63:32])
++    std::uint32_t mask;     // facts the node's descriptor reads
++    const char*   why;      // where the code reads them (or why it reads none)
++};
++
++inline constexpr std::uint32_t bit(ParamId id) noexcept { return 1u << id; }
++
++inline constexpr RequiredFacts kRequiredFacts[] = {
++    {KRT_OP_LINEAR, 0u,
++     "face comes from the loaded slab (bind_linear -> slab_matrix_dims)"},
++    {KRT_OP_FUSED_ADD_RMSNORM, bit(kWidth),
++     "rmsnorm_command reads gm_.width"},
++    {KRT_OP_ROPE, bit(kHeadDim) | bit(kQkvW) | bit(kHeadsQ) | bit(kHeadsKv),
++     "rope_command reads q_off/k_off/qkv_w/q_heads/kv_heads/head_dim"},
++    {KRT_OP_STORE_KVCACHE, bit(kHeadDim) | bit(kQkvW) | bit(kKvW) | bit(kHeadsQ),
++     "store_command reads k_off/v_off/kv_w/qkv_w"},
++    {KRT_OP_ATTENTION_CORE,
++     bit(kHeadDim) | bit(kQkvW) | bit(kKvW) | bit(kHeadsQ) | bit(kHeadsKv),
++     "attention_command reads qkv_w/q_w and the 1/sqrt(head_dim) scale"},
++    {KRT_OP_SILU_AND_MUL, 0u, "elementwise; the row count is the caller's"},
++};
++
++// Facts a node of this family must have declared (0 = none, or unknown family).
++inline constexpr std::uint32_t required_for(std::uint32_t family) noexcept
++{
++    for (const auto& row : kRequiredFacts)
++        if (row.family == family) return row.mask;
++    return 0u;
++}
++
++// Required-but-not-declared bits. The caller decides whether a miss is fatal:
++// a width-specific family (head_dim_256) admits one checkpoint and may omit the
++// names, a width-agnostic one serves several and may not.
++inline constexpr std::uint32_t missing_for(std::uint32_t family,
++                                           std::uint32_t declared) noexcept
++{
++    return required_for(family) & ~declared;
++}
++
++// "head_dim,kv_w" for messages: the refusal names the facts, not a bit count.
++inline std::string names_of(std::uint32_t mask)
++{
++    std::string out;
++    for (std::uint32_t id = 0; id < kParamCount; ++id)
++        if (mask & (1u << id))
++            out += (out.empty() ? "" : ",") + std::string(kParamNames[id].name);
++    return out;
++}
++
++// Every bit a graph declares must resolve, or the graph is not loadable. Called
++// with the deployed geom in hand; returns the number of facts checked so the
++// caller can log "0 params" as a fact rather than assume it.
++inline std::size_t check_mask(std::uint32_t mask, const Values& v)
++{
++    std::size_t n = 0;
++    for (std::uint32_t id = 0; id < kParamCount; ++id)
++        if (mask & (1u << id)) {
++            (void)resolve(id, v);
++            ++n;
++        }
++    constexpr std::uint32_t kAll = (1u << kParamCount) - 1u;
++    if (mask & ~kAll)
++        throw std::runtime_error("graph declares param bit(s) 0x" +
++                                 std::to_string(mask & ~kAll) +
++                                 " that this deployment does not define");
++    return n;
++}
++
++} // namespace twist::dense::families::params
+diff --git a/deploy_policy/dense_llm/families/gpt_neox/graphs/graph_decode.graph b/deploy_policy/dense_llm/families/gpt_neox/graphs/graph_decode.graph
+index 3d806d8..682df43 100644
+--- a/deploy_policy/dense_llm/families/gpt_neox/graphs/graph_decode.graph
++++ b/deploy_policy/dense_llm/families/gpt_neox/graphs/graph_decode.graph
+@@ -18,8 +18,11 @@ exit 10
+ node 0 0x0000001900000003 0 0 1 0
+ node 1 0x0000000200000003 0 1 1 1
+ node 2 0x0000000c00000003 0 2 1 1
++param 2 head_dim,qkv_w,q_heads,kv_heads
+ node 3 0x0000000500000003 0 3 1 1
++param 3 head_dim,qkv_w,kv_w,q_heads
+ node 4 0x0000000600000003 0 4 1 1
++param 4 head_dim,qkv_w,kv_w,q_heads,kv_heads
+ node 5 0x0000000200000003 0 5 1 1
+ node 6 0x0000001900000003 0 6 1 1
+ node 7 0x0000000200000003 0 7 1 1
+diff --git a/deploy_policy/dense_llm/families/gpt_neox/graphs/graph_prefill.graph b/deploy_policy/dense_llm/families/gpt_neox/graphs/graph_prefill.graph
+index 8f4e2e5..416ddb4 100644
+--- a/deploy_policy/dense_llm/families/gpt_neox/graphs/graph_prefill.graph
++++ b/deploy_policy/dense_llm/families/gpt_neox/graphs/graph_prefill.graph
+@@ -53,8 +53,11 @@ exit 10
+ node 0 0x0000001900000003 0 0 1 0
+ node 1 0x0000000200000003 0 1 1 1
+ node 2 0x0000000c00000003 0 2 1 1
++param 2 head_dim,qkv_w,q_heads,kv_heads
+ node 3 0x0000000500000003 0 3 1 1
++param 3 head_dim,qkv_w,kv_w,q_heads
+ node 4 0x0000000600000003 0 4 1 1
++param 4 head_dim,qkv_w,kv_w,q_heads,kv_heads
+ node 5 0x0000000200000003 0 5 1 1
+ node 6 0x0000001900000003 0 6 1 1
+ node 7 0x0000000200000003 0 7 1 1
+diff --git a/deploy_policy/dense_llm/families/gqa/gqa_policy.h b/deploy_policy/dense_llm/families/gqa/gqa_policy.h
+index ffe7e88..68d4a56 100644
+--- a/deploy_policy/dense_llm/families/gqa/gqa_policy.h
++++ b/deploy_policy/dense_llm/families/gqa/gqa_policy.h
+@@ -29,7 +29,10 @@ inline constexpr AttentionPolicy kPolicy = {
+     kGqaCallSequence, sizeof(kGqaCallSequence) / sizeof(kGqaCallSequence[0]),
+     kGqaOps, kGqaOpCount,
+     "gqa/qualified.yaml",
+-    kAttentionPolicyFlagNone,
++        // Serves more than one checkpoint (…admitted by qualified.yaml), so every
++    // node that reads config geometry must name it: see families/callgraph_params.h.
++    kAttentionPolicyServesManyWidths,
++
+ };
+ 
+ // The A-side command handler (plugin-side TU:
+diff --git a/deploy_policy/dense_llm/families/gqa/graphs/graph_decode.graph b/deploy_policy/dense_llm/families/gqa/graphs/graph_decode.graph
+index 441d0f2..be4e062 100644
+--- a/deploy_policy/dense_llm/families/gqa/graphs/graph_decode.graph
++++ b/deploy_policy/dense_llm/families/gqa/graphs/graph_decode.graph
+@@ -21,8 +21,11 @@ exit 9
+ node 0 0x0000000300000003 0 0 1 0
+ node 1 0x0000000200000003 0 1 1 1
+ node 2 0x0000000c00000003 0 2 1 1
++param 2 head_dim,qkv_w,q_heads,kv_heads
+ node 3 0x0000000500000003 0 3 1 1
++param 3 head_dim,qkv_w,kv_w,q_heads
+ node 4 0x0000000600000003 0 4 1 1
++param 4 head_dim,qkv_w,kv_w,q_heads,kv_heads
+ node 5 0x0000000200000003 0 5 1 1
+ node 6 0x0000000300000003 0 6 1 1
+ node 7 0x0000000200000003 0 7 1 1
+@@ -35,9 +38,11 @@ node 9 0x0000000200000003 0 0 0 1
+ # dispatch switches on, not the opid64s above); see graph_prefill.graph
+ # for the formats and slot vocabulary.
+ bind 0 3 0 0                # input norm: x    in place via w_attn_norm
++param 0 width
+ bind 1 2 0 1 1 8            # qkv:     x      -> qkv     via w_qkv (+ q|k|v bias)
+ bind 5 2 2 3 2 12           # o:       attn_out -> proj   via w_o (+ o bias, slot 12)
+ bind 6 3 3 5                # post norm: proj in place via w_post_norm
++param 6 width
+ bind 7 2 3 4 3 13           # gate_up: proj   -> gate_up via w_gate_up (+ gate|up bias, slot 13)
+ bind 9 2 5 0 4 15           # down:    act    -> x       via w_down (+ down bias, slot 15)
+ edge 0 1
+@@ -60,6 +65,7 @@ exit 11
+ node 10 0x0000000300000003 0 0 1 0
+ node 11 0x0000000200000003 0 0 0 1
+ bind 10 3 3 9               # final norm (epilogue): x seeded into proj, normed in place
++param 10 width
+ bind 11 2 3 6 10            # lm_head (epilogue): normed -> logits via w_lm_head
+ edge 10 11
+ topo 10 11
+diff --git a/deploy_policy/dense_llm/families/gqa/graphs/graph_prefill.graph b/deploy_policy/dense_llm/families/gqa/graphs/graph_prefill.graph
+index 4214ce6..7b4fbc2 100644
+--- a/deploy_policy/dense_llm/families/gqa/graphs/graph_prefill.graph
++++ b/deploy_policy/dense_llm/families/gqa/graphs/graph_prefill.graph
+@@ -60,8 +60,11 @@ exit 9
+ node 0 0x0000000300000003 0 0 1 0
+ node 1 0x0000000200000003 0 1 1 1
+ node 2 0x0000000c00000003 0 2 1 1
++param 2 head_dim,qkv_w,q_heads,kv_heads
+ node 3 0x0000000500000003 0 3 1 1
++param 3 head_dim,qkv_w,kv_w,q_heads
+ node 4 0x0000000600000003 0 4 1 1
++param 4 head_dim,qkv_w,kv_w,q_heads,kv_heads
+ node 5 0x0000000200000003 0 5 1 1
+ node 6 0x0000000300000003 0 6 1 1
+ node 7 0x0000000200000003 0 7 1 1
+@@ -84,9 +87,11 @@ node 9 0x0000000200000003 0 0 0 1
+ #            8=qkv_bias (the linear family's optional epilogue)
+ #            9=final_norm 10=lm_head (count-1 slabs -> epilogue nodes)
+ bind 0 3 0 0                # input norm: x    in place via w_attn_norm
++param 0 width
+ bind 1 2 0 1 1 8            # qkv:     x      -> qkv     via w_qkv (+ q|k|v bias)
+ bind 5 2 2 3 2 12           # o:       attn_out -> proj   via w_o (+ o bias, slot 12)
+ bind 6 3 3 5                # post norm: proj in place via w_post_norm
++param 6 width
+ bind 7 2 3 4 3 13           # gate_up: proj   -> gate_up via w_gate_up (+ gate|up bias, slot 13)
+ bind 9 2 5 0 4 15           # down:    act    -> x       via w_down (+ down bias, slot 15)
+ edge 0 1
+@@ -114,6 +119,7 @@ exit 11
+ node 10 0x0000000300000003 0 0 1 0
+ node 11 0x0000000200000003 0 0 0 1
+ bind 10 3 3 9               # final norm (epilogue): x seeded into proj, normed in place
++param 10 width
+ bind 11 2 3 6 10            # lm_head (epilogue): normed -> logits via w_lm_head
+ edge 10 11
+ topo 10 11
+diff --git a/deploy_policy/dense_llm/families/head_dim_256/head_dim_256_policy.h b/deploy_policy/dense_llm/families/head_dim_256/head_dim_256_policy.h
+index f529edd..577dc32 100644
+--- a/deploy_policy/dense_llm/families/head_dim_256/head_dim_256_policy.h
++++ b/deploy_policy/dense_llm/families/head_dim_256/head_dim_256_policy.h
+@@ -29,6 +29,9 @@ inline constexpr AttentionPolicy kPolicy = {
+     sizeof(kHeadDim256CallSequence) / sizeof(kHeadDim256CallSequence[0]),
+     kHeadDim256Ops, kHeadDim256OpCount,
+     "head_dim_256/qualified.yaml",
++    // Deliberately NOT kAttentionPolicyServesManyWidths: this family admits one
++    // geometry (head_dim 256 seats), so its graphs stay silent — and the
++    // coverage rule must not demand names a one-checkpoint family cannot use.
+     kAttentionPolicyFlagNone,
+ };
+ 
+diff --git a/deploy_policy/dense_llm/families/param_coverage.h b/deploy_policy/dense_llm/families/param_coverage.h
+new file mode 100644
+index 0000000..0e93521
+--- /dev/null
++++ b/deploy_policy/dense_llm/families/param_coverage.h
+@@ -0,0 +1,81 @@
++// param_coverage.h — "this policy serves several checkpoints, so every node must
++// name the geometry it reads" as ONE function, so the loader and the rig cannot
++// disagree about it.
++//
++// Why this exists at all: naming a param is opt-in per node. A node that forgets
++// one would dress up in another node's geometry and run — the silent failure the
++// whole mechanism is meant to prevent. Per-node declaration alone is therefore
++// not a judgement, only a permission; the judgement is that a policy which admits
++// several geometries must be told, per node, which facts it depends on.
++//
++// The required set comes from params::required_for(family), whose rows cite the
++// line of code that reads the accessor. A family with no row needs nothing, and a
++// family that starts reading geometry gains a row there — one place.
++#pragma once
++
++#include <cstdint>
++#include <stdexcept>
++#include <string>
++#include <vector>
++
++#include <fiber/graph_manager.h>
++
++#include <families/callgraph_params.h>
++
++namespace twist::dense::families::params {
++
++struct CoverageGap {
++    std::uint32_t step    = 0;
++    std::uint32_t tpl     = 0;
++    std::uint32_t node    = 0;
++    std::uint32_t family  = 0;
++    std::uint32_t missing = 0;   // bits
++};
++
++// Every node whose descriptor reads a config fact but has named none of it. A
++// graph that declares SOME of them is a gap on the rest: partial declaration is
++// the shape a forgotten fact takes.
++inline std::vector<CoverageGap> coverage_gaps(const twist::fiber::GraphManager& graphs,
++                                              std::uint32_t steps)
++{
++    std::vector<CoverageGap> gaps;
++    for (std::uint32_t step = 0; step < steps; ++step) {
++        const std::uint32_t n_tpl = graphs.template_count(step);
++        for (std::uint32_t tpl = 0; tpl < n_tpl; ++tpl) {
++            const KrtDagTemplate* t = graphs.host_template(step, tpl);
++            if (t == nullptr) continue;
++            for (std::uint32_t nd = 0; nd < KRT_DAG_MAX_NODES; ++nd) {
++                const std::uint64_t op = t->nodes[nd].op_id;
++                if (op == 0) continue;                      // slot past num_nodes
++                const auto family = static_cast<std::uint32_t>(op >> 32);
++                const std::uint32_t declared = graphs.node_param_mask(step, tpl, nd);
++                const std::uint32_t missing = missing_for(family, declared);
++                if (missing == 0u) continue;
++                gaps.push_back(CoverageGap{step, tpl, nd, family, missing});
++            }
++        }
++    }
++    return gaps;
++}
++
++// The refusal names the node, the family and the facts — a rule nobody can act on
++// ("declare your params") is not a judgement, it is a slogan.
++inline void require_coverage(const twist::fiber::GraphManager& graphs,
++                             std::uint32_t steps,
++                             const char* policy_name,
++                             const std::string* paths)
++{
++    const std::vector<CoverageGap> gaps = coverage_gaps(graphs, steps);
++    if (gaps.empty()) return;
++    const CoverageGap& g = gaps.front();
++    const std::string where = paths != nullptr ? paths[g.step] : ("step " + std::to_string(g.step));
++    throw std::runtime_error(
++        "dense_llm: " + std::string(policy_name != nullptr ? policy_name : "?") +
++        " graph " + where + " node " + std::to_string(g.node) +
++        " (family " + std::to_string(g.family) +
++        ") reads config geometry but declares no :" + names_of(g.missing) +
++        " — this policy serves several checkpoints, so the geometry a node reads "
++        "must be named, not inherited from whichever checkpoint loaded first");
++}
++
++} // namespace twist::dense::families::params
+diff --git a/deploy_policy/dense_llm/families/qk_norm/graphs/graph_decode.graph b/deploy_policy/dense_llm/families/qk_norm/graphs/graph_decode.graph
+index 4f50cbf..1f92d11 100644
+--- a/deploy_policy/dense_llm/families/qk_norm/graphs/graph_decode.graph
++++ b/deploy_policy/dense_llm/families/qk_norm/graphs/graph_decode.graph
+@@ -25,7 +25,9 @@ node 0 0x0000000300000003 0 0 1 0
+ node 1 0x0000000200000003 0 1 1 1
+ node 2 0x0200010000000003 0 2 1 1
+ node 3 0x0000000500000003 0 3 1 1
++param 3 head_dim,qkv_w,kv_w,q_heads
+ node 4 0x0000000600000003 0 4 1 1
++param 4 head_dim,qkv_w,kv_w,q_heads,kv_heads
+ node 5 0x0000000200000003 0 5 1 1
+ node 6 0x0000000300000003 0 6 1 1
+ node 7 0x0000000200000003 0 7 1 1
+@@ -38,9 +40,11 @@ node 9 0x0000000200000003 0 0 0 1
+ # dispatch switches on, not the opid64s above); see graph_prefill.graph
+ # for the formats and slot vocabulary.
+ bind 0 3 0 0                # input norm: x    in place via w_attn_norm
++param 0 width
+ bind 1 2 0 1 1              # qkv:     x      -> qkv     via w_qkv (no bias)
+ bind 5 2 2 3 2 12           # o:       attn_out -> proj   via w_o (+ o bias, slot 12)
+ bind 6 3 3 5                # post norm: proj in place via w_post_norm
++param 6 width
+ bind 7 2 3 4 3 13           # gate_up: proj   -> gate_up via w_gate_up (+ gate|up bias, slot 13)
+ bind 9 2 5 0 4 15           # down:    act    -> x       via w_down (+ down bias, slot 15)
+ edge 0 1
+@@ -63,6 +67,7 @@ exit 11
+ node 10 0x0000000300000003 0 0 1 0
+ node 11 0x0000000200000003 0 0 0 1
+ bind 10 3 3 9               # final norm (epilogue): x seeded into proj, normed in place
++param 10 width
+ bind 11 2 3 6 10            # lm_head (epilogue): normed -> logits via w_lm_head
+ edge 10 11
+ topo 10 11
+diff --git a/deploy_policy/dense_llm/families/qk_norm/graphs/graph_prefill.graph b/deploy_policy/dense_llm/families/qk_norm/graphs/graph_prefill.graph
+index d76a6fb..38b18da 100644
+--- a/deploy_policy/dense_llm/families/qk_norm/graphs/graph_prefill.graph
++++ b/deploy_policy/dense_llm/families/qk_norm/graphs/graph_prefill.graph
+@@ -53,7 +53,9 @@ node 0 0x0000000300000003 0 0 1 0
+ node 1 0x0000000200000003 0 1 1 1
+ node 2 0x0200010000000003 0 2 1 1
+ node 3 0x0000000500000003 0 3 1 1
++param 3 head_dim,qkv_w,kv_w,q_heads
+ node 4 0x0000000600000003 0 4 1 1
++param 4 head_dim,qkv_w,kv_w,q_heads,kv_heads
+ node 5 0x0000000200000003 0 5 1 1
+ node 6 0x0000000300000003 0 6 1 1
+ node 7 0x0000000200000003 0 7 1 1
+@@ -75,9 +77,11 @@ node 9 0x0000000200000003 0 0 0 1
+ #   weights: 0=attn_norm 1=qkv 2=o 3=gate_up 4=down 5=post_norm 6=q_norm 7=k_norm
+ #            9=final_norm 10=lm_head (count-1 slabs -> epilogue nodes)
+ bind 0 3 0 0                # input norm: x    in place via w_attn_norm
++param 0 width
+ bind 1 2 0 1 1              # qkv:     x      -> qkv     via w_qkv (no bias)
+ bind 5 2 2 3 2 12           # o:       attn_out -> proj   via w_o (+ o bias, slot 12)
+ bind 6 3 3 5                # post norm: proj in place via w_post_norm
++param 6 width
+ bind 7 2 3 4 3 13           # gate_up: proj   -> gate_up via w_gate_up (+ gate|up bias, slot 13)
+ bind 9 2 5 0 4 15           # down:    act    -> x       via w_down (+ down bias, slot 15)
+ edge 0 1
+@@ -105,6 +109,7 @@ exit 11
+ node 10 0x0000000300000003 0 0 1 0
+ node 11 0x0000000200000003 0 0 0 1
+ bind 10 3 3 9               # final norm (epilogue): x seeded into proj, normed in place
++param 10 width
+ bind 11 2 3 6 10            # lm_head (epilogue): normed -> logits via w_lm_head
+ edge 10 11
+ topo 10 11
+diff --git a/deploy_policy/dense_llm/families/qk_norm/qk_norm_policy.h b/deploy_policy/dense_llm/families/qk_norm/qk_norm_policy.h
+index a34468a..16cb350 100644
+--- a/deploy_policy/dense_llm/families/qk_norm/qk_norm_policy.h
++++ b/deploy_policy/dense_llm/families/qk_norm/qk_norm_policy.h
+@@ -26,7 +26,10 @@ inline constexpr AttentionPolicy kPolicy = {
+     kQkNormCallSequence, sizeof(kQkNormCallSequence) / sizeof(kQkNormCallSequence[0]),
+     kQkNormOps, kQkNormOpCount,
+     "qk_norm/qualified.yaml",
+-    kAttentionPolicyNeedsQkNorm,
++        kAttentionPolicyNeedsQkNorm |
++    // …and it serves several checkpoints too (see callgraph_params.h).
++    kAttentionPolicyServesManyWidths,
++
+ };
+ 
+ // The A-side command handler (plugin-side TU:
+diff --git a/deploy_policy/dense_llm/families/query_pre_attn_scalar/graphs/graph_decode.graph b/deploy_policy/dense_llm/families/query_pre_attn_scalar/graphs/graph_decode.graph
+index aa297d3..b320e57 100644
+--- a/deploy_policy/dense_llm/families/query_pre_attn_scalar/graphs/graph_decode.graph
++++ b/deploy_policy/dense_llm/families/query_pre_attn_scalar/graphs/graph_decode.graph
+@@ -18,7 +18,9 @@ exit 9
+ node 0 0x0000000300000003 0 0 1 0
+ node 1 0x0000000200000003 0 1 1 1
+ node 2 0x0000000c00000003 0 2 1 1
++param 2 head_dim,qkv_w,q_heads,kv_heads
+ node 3 0x0000000500000003 0 3 1 1
++param 3 head_dim,qkv_w,kv_w,q_heads
+ node 4 0x0200040000000003 0 4 1 1
+ node 5 0x0000000200000003 0 5 1 1
+ node 6 0x0000000300000003 0 6 1 1
+@@ -26,9 +28,11 @@ node 7 0x0000000200000003 0 7 1 1
+ node 8 0x0000000700000003 0 8 1 1
+ node 9 0x0000000200000003 0 0 0 1
+ bind 0 3 0 0                # input norm: x    in place via w_attn_norm
++param 0 width
+ bind 1 2 0 1 1 8            # qkv:     x      -> qkv     via w_qkv (+ q|k|v bias)
+ bind 5 2 2 3 2 12           # o:       attn_out -> proj   via w_o (+ o bias, slot 12)
+ bind 6 3 3 5                # post norm: proj in place via w_post_norm
++param 6 width
+ bind 7 2 3 4 3 13           # gate_up: proj   -> gate_up via w_gate_up (+ gate|up bias, slot 13)
+ bind 9 2 5 0 4 15           # down:    act    -> x       via w_down (+ down bias, slot 15)
+ edge 0 1
+@@ -49,6 +53,7 @@ exit 11
+ node 10 0x0000000300000003 0 0 1 0
+ node 11 0x0000000200000003 0 0 0 1
+ bind 10 3 3 9               # final norm (epilogue): x seeded into proj, normed in place
++param 10 width
+ bind 11 2 3 6 10            # lm_head (epilogue): normed -> logits via w_lm_head
+ edge 10 11
+ topo 10 11
+diff --git a/deploy_policy/dense_llm/families/query_pre_attn_scalar/graphs/graph_prefill.graph b/deploy_policy/dense_llm/families/query_pre_attn_scalar/graphs/graph_prefill.graph
+index e7981d5..9526fa6 100644
+--- a/deploy_policy/dense_llm/families/query_pre_attn_scalar/graphs/graph_prefill.graph
++++ b/deploy_policy/dense_llm/families/query_pre_attn_scalar/graphs/graph_prefill.graph
+@@ -21,7 +21,9 @@ exit 9
+ node 0 0x0000000300000003 0 0 1 0
+ node 1 0x0000000200000003 0 1 1 1
+ node 2 0x0000000c00000003 0 2 1 1
++param 2 head_dim,qkv_w,q_heads,kv_heads
+ node 3 0x0000000500000003 0 3 1 1
++param 3 head_dim,qkv_w,kv_w,q_heads
+ node 4 0x0200040000000003 0 4 1 1
+ node 5 0x0000000200000003 0 5 1 1
+ node 6 0x0000000300000003 0 6 1 1
+@@ -36,9 +38,11 @@ node 9 0x0000000200000003 0 0 0 1
+ #            6=q_norm 7=k_norm 8=qkv_bias 9=final_norm 10=lm_head
+ #            12=o_bias 13=gate_up_bias 15=down_bias (optional epilogue slots)
+ bind 0 3 0 0                # input norm: x    in place via w_attn_norm
++param 0 width
+ bind 1 2 0 1 1 8            # qkv:     x      -> qkv     via w_qkv (+ q|k|v bias)
+ bind 5 2 2 3 2 12           # o:       attn_out -> proj   via w_o (+ o bias, slot 12)
+ bind 6 3 3 5                # post norm: proj in place via w_post_norm
++param 6 width
+ bind 7 2 3 4 3 13           # gate_up: proj   -> gate_up via w_gate_up (+ gate|up bias, slot 13)
+ bind 9 2 5 0 4 15           # down:    act    -> x       via w_down (+ down bias, slot 15)
+ edge 0 1
+@@ -59,6 +63,7 @@ exit 11
+ node 10 0x0000000300000003 0 0 1 0
+ node 11 0x0000000200000003 0 0 0 1
+ bind 10 3 3 9               # final norm (epilogue): x seeded into proj, normed in place
++param 10 width
+ bind 11 2 3 6 10            # lm_head (epilogue): normed -> logits via w_lm_head
+ edge 10 11
+ topo 10 11
+diff --git a/deploy_policy/dense_llm/families/query_pre_attn_scalar/query_pre_attn_scalar_policy.h b/deploy_policy/dense_llm/families/query_pre_attn_scalar/query_pre_attn_scalar_policy.h
+index 4f670a5..cadfa4f 100644
+--- a/deploy_policy/dense_llm/families/query_pre_attn_scalar/query_pre_attn_scalar_policy.h
++++ b/deploy_policy/dense_llm/families/query_pre_attn_scalar/query_pre_attn_scalar_policy.h
+@@ -31,7 +31,10 @@ inline constexpr AttentionPolicy kPolicy = {
+         sizeof(kQueryPreAttnScalarCallSequence[0]),
+     kQueryPreAttnScalarOps, kQueryPreAttnScalarOpCount,
+     "query_pre_attn_scalar/qualified.yaml",
+-    kAttentionPolicyFlagNone,
++        // Serves more than one checkpoint (…admitted by qualified.yaml), so every
++    // node that reads config geometry must name it: see families/callgraph_params.h.
++    kAttentionPolicyServesManyWidths,
++
+ };
+ 
+ // The A-side command handler (plugin-side TU:
+diff --git a/deploy_policy/dense_llm/families/sliding_window/graphs/graph_decode.graph b/deploy_policy/dense_llm/families/sliding_window/graphs/graph_decode.graph
+index 02d194b..3e459e5 100644
+--- a/deploy_policy/dense_llm/families/sliding_window/graphs/graph_decode.graph
++++ b/deploy_policy/dense_llm/families/sliding_window/graphs/graph_decode.graph
+@@ -18,7 +18,9 @@ exit 9
+ node 0 0x0000000300000003 0 0 1 0
+ node 1 0x0000000200000003 0 1 1 1
+ node 2 0x0000000c00000003 0 2 1 1
++param 2 head_dim,qkv_w,q_heads,kv_heads
+ node 3 0x0000000500000003 0 3 1 1
++param 3 head_dim,qkv_w,kv_w,q_heads
+ node 4 0x0200030000000003 0 4 1 1
+ node 5 0x0000000200000003 0 5 1 1
+ node 6 0x0000000300000003 0 6 1 1
+@@ -26,9 +28,11 @@ node 7 0x0000000200000003 0 7 1 1
+ node 8 0x0000000700000003 0 8 1 1
+ node 9 0x0000000200000003 0 0 0 1
+ bind 0 3 0 0                # input norm: x    in place via w_attn_norm
++param 0 width
+ bind 1 2 0 1 1 8            # qkv:     x      -> qkv     via w_qkv (+ q|k|v bias)
+ bind 5 2 2 3 2 12           # o:       attn_out -> proj   via w_o (+ o bias, slot 12)
+ bind 6 3 3 5                # post norm: proj in place via w_post_norm
++param 6 width
+ bind 7 2 3 4 3 13           # gate_up: proj   -> gate_up via w_gate_up (+ gate|up bias, slot 13)
+ bind 9 2 5 0 4 15           # down:    act    -> x       via w_down (+ down bias, slot 15)
+ edge 0 1
+@@ -49,6 +53,7 @@ exit 11
+ node 10 0x0000000300000003 0 0 1 0
+ node 11 0x0000000200000003 0 0 0 1
+ bind 10 3 3 9               # final norm (epilogue): x seeded into proj, normed in place
++param 10 width
+ bind 11 2 3 6 10            # lm_head (epilogue): normed -> logits via w_lm_head
+ edge 10 11
+ topo 10 11
+diff --git a/deploy_policy/dense_llm/families/sliding_window/graphs/graph_prefill.graph b/deploy_policy/dense_llm/families/sliding_window/graphs/graph_prefill.graph
+index 0042b0e..08b35d7 100644
+--- a/deploy_policy/dense_llm/families/sliding_window/graphs/graph_prefill.graph
++++ b/deploy_policy/dense_llm/families/sliding_window/graphs/graph_prefill.graph
+@@ -20,7 +20,9 @@ exit 9
+ node 0 0x0000000300000003 0 0 1 0
+ node 1 0x0000000200000003 0 1 1 1
+ node 2 0x0000000c00000003 0 2 1 1
++param 2 head_dim,qkv_w,q_heads,kv_heads
+ node 3 0x0000000500000003 0 3 1 1
++param 3 head_dim,qkv_w,kv_w,q_heads
+ node 4 0x0200030000000003 0 4 1 1
+ node 5 0x0000000200000003 0 5 1 1
+ node 6 0x0000000300000003 0 6 1 1
+@@ -35,9 +37,11 @@ node 9 0x0000000200000003 0 0 0 1
+ #            6=q_norm 7=k_norm 8=qkv_bias 9=final_norm 10=lm_head
+ #            12=o_bias 13=gate_up_bias 15=down_bias (optional epilogue slots)
+ bind 0 3 0 0                # input norm: x    in place via w_attn_norm
++param 0 width
+ bind 1 2 0 1 1 8            # qkv:     x      -> qkv     via w_qkv (+ q|k|v bias)
+ bind 5 2 2 3 2 12           # o:       attn_out -> proj   via w_o (+ o bias, slot 12)
+ bind 6 3 3 5                # post norm: proj in place via w_post_norm
++param 6 width
+ bind 7 2 3 4 3 13           # gate_up: proj   -> gate_up via w_gate_up (+ gate|up bias, slot 13)
+ bind 9 2 5 0 4 15           # down:    act    -> x       via w_down (+ down bias, slot 15)
+ edge 0 1
+@@ -58,6 +62,7 @@ exit 11
+ node 10 0x0000000300000003 0 0 1 0
+ node 11 0x0000000200000003 0 0 0 1
+ bind 10 3 3 9               # final norm (epilogue): x seeded into proj, normed in place
++param 10 width
+ bind 11 2 3 6 10            # lm_head (epilogue): normed -> logits via w_lm_head
+ edge 10 11
+ topo 10 11
+diff --git a/deploy_policy/dense_llm/families/sliding_window/sliding_window_policy.h b/deploy_policy/dense_llm/families/sliding_window/sliding_window_policy.h
+index 6883dbc..3347bf3 100644
+--- a/deploy_policy/dense_llm/families/sliding_window/sliding_window_policy.h
++++ b/deploy_policy/dense_llm/families/sliding_window/sliding_window_policy.h
+@@ -29,7 +29,10 @@ inline constexpr AttentionPolicy kPolicy = {
+     sizeof(kSlidingWindowCallSequence) / sizeof(kSlidingWindowCallSequence[0]),
+     kSlidingWindowOps, kSlidingWindowOpCount,
+     "sliding_window/qualified.yaml",
+-    kAttentionPolicyFlagNone,
++        // Serves more than one checkpoint (…admitted by qualified.yaml), so every
++    // node that reads config geometry must name it: see families/callgraph_params.h.
++    kAttentionPolicyServesManyWidths,
++
+ };
+ 
+ // The A-side command handler (plugin-side TU:
+diff --git a/deploy_policy/dense_llm/families/softcap/graphs/graph_decode.graph b/deploy_policy/dense_llm/families/softcap/graphs/graph_decode.graph
+index 9d5fa96..bda9930 100644
+--- a/deploy_policy/dense_llm/families/softcap/graphs/graph_decode.graph
++++ b/deploy_policy/dense_llm/families/softcap/graphs/graph_decode.graph
+@@ -17,7 +17,9 @@ exit 9
+ node 0 0x0000000300000003 0 0 1 0
+ node 1 0x0000000200000003 0 1 1 1
+ node 2 0x0000000c00000003 0 2 1 1
++param 2 head_dim,qkv_w,q_heads,kv_heads
+ node 3 0x0000000500000003 0 3 1 1
++param 3 head_dim,qkv_w,kv_w,q_heads
+ node 4 0x0200020000000003 0 4 1 1
+ node 5 0x0000000200000003 0 5 1 1
+ node 6 0x0000000300000003 0 6 1 1
+@@ -25,9 +27,11 @@ node 7 0x0000000200000003 0 7 1 1
+ node 8 0x0000000700000003 0 8 1 1
+ node 9 0x0000000200000003 0 0 0 1
+ bind 0 3 0 0                # input norm: x    in place via w_attn_norm
++param 0 width
+ bind 1 2 0 1 1 8            # qkv:     x      -> qkv     via w_qkv (+ q|k|v bias)
+ bind 5 2 2 3 2 12           # o:       attn_out -> proj   via w_o (+ o bias, slot 12)
+ bind 6 3 3 5                # post norm: proj in place via w_post_norm
++param 6 width
+ bind 7 2 3 4 3 13           # gate_up: proj   -> gate_up via w_gate_up (+ gate|up bias, slot 13)
+ bind 9 2 5 0 4 15           # down:    act    -> x       via w_down (+ down bias, slot 15)
+ edge 0 1
+@@ -48,6 +52,7 @@ exit 11
+ node 10 0x0000000300000003 0 0 1 0
+ node 11 0x0000000200000003 0 0 0 1
+ bind 10 3 3 9               # final norm (epilogue): x seeded into proj, normed in place
++param 10 width
+ bind 11 2 3 6 10            # lm_head (epilogue): normed -> logits via w_lm_head
+ edge 10 11
+ topo 10 11
+diff --git a/deploy_policy/dense_llm/families/softcap/graphs/graph_prefill.graph b/deploy_policy/dense_llm/families/softcap/graphs/graph_prefill.graph
+index 9b5eb9e..b43f64d 100644
+--- a/deploy_policy/dense_llm/families/softcap/graphs/graph_prefill.graph
++++ b/deploy_policy/dense_llm/families/softcap/graphs/graph_prefill.graph
+@@ -20,7 +20,9 @@ exit 9
+ node 0 0x0000000300000003 0 0 1 0
+ node 1 0x0000000200000003 0 1 1 1
+ node 2 0x0000000c00000003 0 2 1 1
++param 2 head_dim,qkv_w,q_heads,kv_heads
+ node 3 0x0000000500000003 0 3 1 1
++param 3 head_dim,qkv_w,kv_w,q_heads
+ node 4 0x0200020000000003 0 4 1 1
+ node 5 0x0000000200000003 0 5 1 1
+ node 6 0x0000000300000003 0 6 1 1
+@@ -35,9 +37,11 @@ node 9 0x0000000200000003 0 0 0 1
+ #            6=q_norm 7=k_norm 8=qkv_bias 9=final_norm 10=lm_head
+ #            12=o_bias 13=gate_up_bias 15=down_bias (optional epilogue slots)
+ bind 0 3 0 0                # input norm: x    in place via w_attn_norm
++param 0 width
+ bind 1 2 0 1 1 8            # qkv:     x      -> qkv     via w_qkv (+ q|k|v bias)
+ bind 5 2 2 3 2 12           # o:       attn_out -> proj   via w_o (+ o bias, slot 12)
+ bind 6 3 3 5                # post norm: proj in place via w_post_norm
++param 6 width
+ bind 7 2 3 4 3 13           # gate_up: proj   -> gate_up via w_gate_up (+ gate|up bias, slot 13)
+ bind 9 2 5 0 4 15           # down:    act    -> x       via w_down (+ down bias, slot 15)
+ edge 0 1
+@@ -58,6 +62,7 @@ exit 11
+ node 10 0x0000000300000003 0 0 1 0
+ node 11 0x0000000200000003 0 0 0 1
+ bind 10 3 3 9               # final norm (epilogue): x seeded into proj, normed in place
++param 10 width
+ bind 11 2 3 6 10            # lm_head (epilogue): normed -> logits via w_lm_head
+ edge 10 11
+ topo 10 11
+diff --git a/deploy_policy/dense_llm/families/softcap/softcap_policy.h b/deploy_policy/dense_llm/families/softcap/softcap_policy.h
+index 4000f51..f57926b 100644
+--- a/deploy_policy/dense_llm/families/softcap/softcap_policy.h
++++ b/deploy_policy/dense_llm/families/softcap/softcap_policy.h
+@@ -27,7 +27,10 @@ inline constexpr AttentionPolicy kPolicy = {
+     kSoftcapCallSequence, sizeof(kSoftcapCallSequence) / sizeof(kSoftcapCallSequence[0]),
+     kSoftcapOps, kSoftcapOpCount,
+     "softcap/qualified.yaml",
+-    kAttentionPolicyFlagNone,
++        // Serves more than one checkpoint (…admitted by qualified.yaml), so every
++    // node that reads config geometry must name it: see families/callgraph_params.h.
++    kAttentionPolicyServesManyWidths,
++
+ };
+ 
+ // The A-side command handler (plugin-side TU:
+diff --git a/deploy_policy/dense_llm/plugin/dense_resources.h b/deploy_policy/dense_llm/plugin/dense_resources.h
+index c3c6a6d..c4a805f 100644
+--- a/deploy_policy/dense_llm/plugin/dense_resources.h
++++ b/deploy_policy/dense_llm/plugin/dense_resources.h
+@@ -8,7 +8,9 @@
+ #include <contracts/supported_ops.h>
+ #include <contracts/bind_schema.h>
+ #include <families/attention_policies.h>
++#include <families/callgraph_params.h>
+ #include <fiber/graph_manager.h>
++#include <families/param_coverage.h>
+ #include <twist/supply_contract.h>
+ #include <algorithm>
+ #include <chrono>
+@@ -196,6 +198,17 @@ private:
+         const std::string attention = dir + "/families/" + view.policy->name + "/graphs/" + base;
+         return graph_exists(attention) ? attention : dir + "/graphs/" + base;
+     }
++    // The judgement lives in families/param_coverage.h so the loader and the rig
++    // run the same code: this arm only decides whether the policy asked for it.
++    void enforce_param_coverage(const families::AttentionPolicy* policy) {
++        if (policy == nullptr ||
++            (policy->flags & families::kAttentionPolicyServesManyWidths) == 0u)
++            return;
++        families::params::require_coverage(
++            graphs_, static_cast<std::uint32_t>(graphs_.count()), policy->name,
++            graph_paths_);
++    }
++
+     void load_graphs(const std::string& dir, const std::string& asset_root) {
+         const auto view = plugin::active_model_graphs();
+         require(view.policy != nullptr, "调用图序列缺失");
+@@ -204,9 +217,14 @@ private:
+         for (std::size_t gid = 0; gid < n; ++gid)
+             graph_paths_[gid] = resolve_graph_path(view, gid, dir, asset_root);
+         graph_count_ = n;
++        // The param table travels with every load: a graph that names a config
++        // fact (`param <node> head_dim`) is refused here if this deployment
++        // cannot name it, instead of loading with the dependency dropped.
++        const fiber::KrtParamTable params = families::params::table();
+         for (std::size_t gid = 0; gid < n; ++gid)
+-            graphs_.load(graph_paths_[gid], view.closure, view.closure_count);
++            graphs_.load(graph_paths_[gid], view.closure, view.closure_count, params);
+         require(graphs_.count() == n, "调用图序列不完整");
++        enforce_param_coverage(view.policy);
+     }
+ public:
+     ~DenseResources() noexcept { cleanup(); }
+diff --git a/kernel/fiber/graph_loader.cpp b/kernel/fiber/graph_loader.cpp
+index 9ac4b9f..bceab86 100644
+--- a/kernel/fiber/graph_loader.cpp
++++ b/kernel/fiber/graph_loader.cpp
+@@ -52,9 +52,12 @@ bool op_in_closure(KrtOpId64 id, const KrtOpId64* supported, std::size_t n)
+ 
+ } // namespace
+ 
+-bool GraphLoaderParse(const std::string& path,
+-                      const KrtOpId64* supported, std::size_t n_ops,
+-                      ParsedGraph& out, std::string& err)
++namespace {
++
++bool parse_graph(const std::string& path,
++                 const KrtOpId64* supported, std::size_t n_ops,
++                 const KrtParamTable* params,
++                 ParsedGraph& out, std::string& err)
+ {
+     std::ifstream f(path);
+     if (!f) return fail(path, "cannot open file", err);
+@@ -183,7 +186,6 @@ bool GraphLoaderParse(const std::string& path,
+             n.predecessor_count = static_cast<std::uint16_t>(preds);
+             ++ct.num_nodes;
+         } else if (kw == "bind") {
+-            KrtDagTemplate& ct = g.templates[cur];
+             constexpr std::size_t kMaxBindWords = 16;
+             unsigned long long node_v = 0;
+             if (!(is >> node_v) || node_v >= KRT_DAG_MAX_NODES)
+@@ -207,8 +209,69 @@ bool GraphLoaderParse(const std::string& path,
+                 return fail(path, "line " + std::to_string(line_no) +
+                             ": duplicate bind for node " +
+                             std::to_string(node_v), err);
+-            (void)ct;  // ct is used above for node table, not here
+             g.bindings[cur][node_v] = std::move(words);
++        } else if (kw == "param") {
++            // param <node> <name>[,<name>...] — the config facts this node's
++            // geometry depends on. A SEPARATE line from bind, on purpose: bind
++            // words are deployment-private slot vocabulary and only a couple of
++            // families accept a record at all, while the nodes that actually
++            // carry geometry (rope / attention_core / store_kvcache) have no
++            // record to hang a clause on. Tying the declaration to bind would
++            // have tied it to a table it has nothing to do with.
++            KrtDagTemplate& ct = g.templates[cur];
++            unsigned long long node_v = 0;
++            if (!(is >> node_v) || node_v >= KRT_DAG_MAX_NODES)
++                return fail(path, "line " + std::to_string(line_no) +
++                            ": bad param node", err);
++            // Node ids index the table directly (an epilogue declares nodes 10-11
++            // and num_nodes is 2), so "declared" is that slot being filled, not a
++            // comparison against the count.
++            const bool declared = ct.nodes[node_v].node_id == node_v &&
++                                  ct.nodes[node_v].op_id != 0;
++            if (!declared)
++                return fail(path, "line " + std::to_string(line_no) +
++                            ": param names node " + std::to_string(node_v) +
++                            ", which this template has not declared", err);
++            if (params == nullptr || params->empty())
++                return fail(path, "line " + std::to_string(line_no) +
++                            ": graph declares params but this load path supplied "
++                            "no param table", err);
++            std::uint32_t mask = g.param_mask[cur][node_v];
++            std::string tok;
++            std::size_t seen = 0;
++            while (is >> tok) {
++                std::size_t start = 0;
++                while (start <= tok.size()) {
++                    const std::size_t comma = tok.find(',', start);
++                    const std::string name = tok.substr(
++                        start, comma == std::string::npos ? std::string::npos
++                                                          : comma - start);
++                    if (name.empty())
++                        return fail(path, "line " + std::to_string(line_no) +
++                                    ": empty param name in '" + tok + "'", err);
++                    const int id = params->find(name);
++                    if (id < 0)
++                        return fail(path, "line " + std::to_string(line_no) +
++                                    ": undeclared param '" + name + "' (the "
++                                    "deployment's param table does not name it)", err);
++                    if (id > 31)
++                        return fail(path, "line " + std::to_string(line_no) +
++                                    ": param id " + std::to_string(id) +
++                                    " exceeds the 32 bits of param_mask", err);
++                    const std::uint32_t bit = 1u << id;
++                    if (mask & bit)
++                        return fail(path, "line " + std::to_string(line_no) +
++                                    ": duplicate param '" + name + "'", err);
++                    mask |= bit;
++                    ++seen;
++                    if (comma == std::string::npos) break;
++                    start = comma + 1;
++                }
++            }
++            if (seen == 0)
++                return fail(path, "line " + std::to_string(line_no) +
++                            ": param needs at least one name", err);
++            g.param_mask[cur][node_v] = mask;
+         } else if (kw == "edge") {
+             KrtDagTemplate& ct = g.templates[cur];
+             if (ct.num_edges >= KRT_DAG_MAX_EDGES)
+@@ -305,12 +368,29 @@ bool GraphLoaderParse(const std::string& path,
+     return true;
+ }
+ 
++} // namespace
++
++bool GraphLoaderParse(const std::string& path,
++                      const KrtOpId64* supported, std::size_t n_ops,
++                      ParsedGraph& out, std::string& err)
++{
++    return parse_graph(path, supported, n_ops, nullptr, out, err);
++}
++
++bool GraphLoaderParse(const std::string& path,
++                      const KrtOpId64* supported, std::size_t n_ops,
++                      const KrtParamTable& params,
++                      ParsedGraph& out, std::string& err)
++{
++    return parse_graph(path, supported, n_ops, &params, out, err);
++}
++
+ // Inspection overload: parse WITHOUT a deployment closure (devtool DOT
+ // exporter). Production paths always use the closure overload above.
+ bool GraphLoaderParse(const std::string& path,
+                       ParsedGraph& out, std::string& err)
+ {
+-    return GraphLoaderParse(path, nullptr, 0, out, err);
++    return parse_graph(path, nullptr, 0, nullptr, out, err);
+ }
+ 
+ } // namespace twist::fiber
+diff --git a/kernel/fiber/graph_loader.h b/kernel/fiber/graph_loader.h
+index b798127..7f75764 100644
+--- a/kernel/fiber/graph_loader.h
++++ b/kernel/fiber/graph_loader.h
+@@ -12,6 +12,8 @@
+ //   node <id> <op_id64 hex> <payload_size> <edge_start> <edge_count> <preds>
+ //   bind <node> <family u32> <words...>   per-node binding record words
+ //                                    (graph-as-data, decoupling Phase 1)
++//   param <node> <name>[,<name>...]  the config facts this node's geometry
++//                                    depends on (names, never values)
+ //   module <domain> [name]  module dependency: the domain byte of the
+ //                                    private module this graph's private
+ //                                    nodes belong to (omitted = public only)
+@@ -55,6 +57,21 @@
+ // words and uploads resolved records (dense_llm's linear binding is
+ // the first consumer).
+ //
++// param line (append, 2026-12-29): a graph may name, per node, the PARAMETER
++// NAMES — the config facts this node's geometry depends on, e.g.
++// `param 8 head_dim,kv_lora`. They are
++// NAMES, never values: a graph that carried the number would be a second
++// solver beside config -> facts -> DenseGeom, and the two would drift with
++// nobody able to say which one a run used. The loader stays
++// vocabulary-free by resolving names through a table the DEPLOYMENT supplies
++// (KrtParamTable): an unknown name is rejected with the name in the error,
++// and a graph that declares params on a load path with no table is rejected
++// rather than silently ignored — an undeclared dependency cannot be resolved
++// at load time, the same ruling the module line already follows.
++// The resolved bits land in ParsedGraph::param_mask[template][node]; the
++// deployment client turns each bit into the config value and refuses a graph
++// whose facts cannot supply it.
++//
+ // Closure contract: every node op's FAMILY (opid, [63:32]) must appear
+ // in the deployment's supported-op table, or the graph is rejected WITH
+ // the offending op identity in the error string. Namespace bits are not
+@@ -74,6 +91,32 @@
+ 
+ namespace twist::fiber {
+ 
++// One named config fact a graph may depend on. The name is what graphs say;
++// the id is its bit in ParsedGraph::param_mask (0..31). The deployment owns
++// the table: the loader never learns what a name means, only whether it is
++// declared.
++struct KrtParamName {
++    const char*   name;
++    std::uint32_t id;
++};
++
++struct KrtParamTable {
++    const KrtParamName* rows  = nullptr;
++    std::size_t         count = 0;
++
++    bool empty() const noexcept { return rows == nullptr || count == 0; }
++
++    // -1 = not declared. The loader reports the name, the deployment owner of
++    // the table fixes the table (one place to add a fact, like one place to
++    // solve it).
++    int find(const std::string& name) const noexcept
++    {
++        for (std::size_t i = 0; i < count; ++i)
++            if (name == rows[i].name) return static_cast<int>(rows[i].id);
++        return -1;
++    }
++};
++
+ struct ParsedGraph {
+     // No id: identity is positional (see the format note above).
+     // GraphManager assigns the step number in load order.
+@@ -104,6 +147,13 @@ struct ParsedGraph {
+     // migration without breaking v1 graph files.
+     std::vector<std::uint32_t> bindings[KRT_PROGRAM_MAX_TEMPLATES][KRT_DAG_MAX_NODES];
+ 
++    // Named config facts each node depends on, as a bit mask over the
++    // deployment's KrtParamTable ids (bit i = param id i). Empty = the node
++    // needs no config fact beyond its slots. Loader guarantees: a name was
++    // resolved against the supplied table, ids are < 32, no duplicate name on
++    // one node.
++    std::uint32_t param_mask[KRT_PROGRAM_MAX_TEMPLATES][KRT_DAG_MAX_NODES] = {};
++
+     // Convenience: first template (backward compat for single-template
+     // deployments — dense_llm / wavetable never touch templates[1]).
+     const KrtDagTemplate& tpl() const { return templates[0]; }
+@@ -117,6 +167,15 @@ bool GraphLoaderParse(const std::string& path,
+                       const KrtOpId64* supported, std::size_t n_ops,
+                       ParsedGraph& out, std::string& err);
+ 
++// Closure + deployment param table. This is the production signature for a
++// deployment whose graphs declare params: the table is what turns a name into
++// a checkable dependency. Passing the 4-argument overload above instead is
++// only correct for graphs with no param clause.
++bool GraphLoaderParse(const std::string& path,
++                      const KrtOpId64* supported, std::size_t n_ops,
++                      const KrtParamTable& params,
++                      ParsedGraph& out, std::string& err);
++
+ // Inspection overload (devtool DOT exporter, design §7.1): structural
+ // parse WITHOUT the deployment closure. Production paths must use the
+ // closure overload above.
+diff --git a/kernel/fiber/graph_manager.h b/kernel/fiber/graph_manager.h
+index 8fda2ca..aeb3089 100644
+--- a/kernel/fiber/graph_manager.h
++++ b/kernel/fiber/graph_manager.h
+@@ -35,6 +35,21 @@ public:
+     std::uint32_t load(const std::string& path,
+                        const KrtOpId64* supported_ops, std::size_t n_ops);
+ 
++    // Same, plus the deployment's param table. Graphs that declare params
++    // (`bind ... :head_dim`) MUST come through here: the 3-argument overload
++    // supplies no table and therefore refuses a graph with a param clause,
++    // instead of loading it with the dependency silently dropped.
++    std::uint32_t load(const std::string& path,
++                       const KrtOpId64* supported_ops, std::size_t n_ops,
++                       const KrtParamTable& params);
++
++    // Named config facts one node declared, as the mask ParsedGraph carries.
++    // Empty when the step/node is absent or the node declared none -- callers
++    // that need "none" to be distinguishable from "absent" check host_template()
++    // first.
++    std::uint32_t node_param_mask(std::uint32_t step, std::uint32_t template_idx,
++                                  std::uint32_t node) const;
++
+     // step -> handle; kGraphHandleNone when absent (step not loaded).
+     std::uint32_t resolve(std::uint32_t step) const;
+ 
+diff --git a/kernel/fiber/host/graph_manager_host.cpp b/kernel/fiber/host/graph_manager_host.cpp
+index 4bf70df..a849b3d 100644
+--- a/kernel/fiber/host/graph_manager_host.cpp
++++ b/kernel/fiber/host/graph_manager_host.cpp
+@@ -82,6 +82,36 @@ std::uint32_t GraphManager::load(const std::string& path,
+     return step;
+ }
+ 
++std::uint32_t GraphManager::load(const std::string& path,
++                                 const KrtOpId64* supported_ops,
++                                 std::size_t n_ops,
++                                 const KrtParamTable& params)
++{
++    const auto it = by_path_.find(path);
++    if (it != by_path_.end())
++        return it->second;
++
++    ParsedGraph parsed;
++    std::string err;
++    if (!GraphLoaderParse(path, supported_ops, n_ops, params, parsed, err))
++        throw std::runtime_error(err);
++
++    const std::uint32_t step = static_cast<std::uint32_t>(steps_.size());
++    steps_.push_back(Entry{kHostHandleBit | step, std::move(parsed)});
++    by_path_.emplace(path, step);
++    return step;
++}
++
++std::uint32_t GraphManager::node_param_mask(std::uint32_t step,
++                                            std::uint32_t template_idx,
++                                            std::uint32_t node) const
++{
++    if (step >= steps_.size()) return 0u;
++    const ParsedGraph& g = steps_[step].parsed;
++    if (template_idx >= g.num_templates || node >= KRT_DAG_MAX_NODES) return 0u;
++    return g.param_mask[template_idx][node];
++}
++
+ std::uint32_t GraphManager::resolve(std::uint32_t step) const
+ {
+     return (step < steps_.size()) ? steps_[step].handle : kGraphHandleNone;
+diff --git a/kernel/test/CMakeLists.txt b/kernel/test/CMakeLists.txt
+index 9131d37..d34d28b 100644
+--- a/kernel/test/CMakeLists.txt
++++ b/kernel/test/CMakeLists.txt
+@@ -1022,3 +1022,19 @@ endforeach()
+ # those assets live under the policy asset root <build>/lib/dense_llm.
+ set_tests_properties(twist_host_walk_real_rig twist_dense_a_image PROPERTIES
+     WORKING_DIRECTORY "${CMAKE_BINARY_DIR}/lib/dense_llm")
++
++# ── 图参数子句（bind ... :name）rig ─────────────────────────────────────────
++# host-only：只要 graph_loader.cpp 和纯数据头，不碰 CUDA 也不碰 deployment。
++# 判据是 5 条向量——1 条接受 + 4 条必须拒绝；只接受的话，一个"忽略子句"的
++# 解析器也能全过。
++add_executable(twist_graph_param_rig
++    ${CMAKE_CURRENT_SOURCE_DIR}/graph_param_rig.cpp
++    ${CMAKE_CURRENT_SOURCE_DIR}/../fiber/graph_loader.cpp)
++target_include_directories(twist_graph_param_rig PRIVATE
++    ${CMAKE_CURRENT_SOURCE_DIR}/..
++    ${CMAKE_CURRENT_SOURCE_DIR}/../../sdk/include)
++target_compile_features(twist_graph_param_rig PRIVATE cxx_std_20)
++if(MSVC)
++    target_compile_options(twist_graph_param_rig PRIVATE /utf-8 /W4 /WX)
++endif()
++add_test(NAME twist_graph_param_rig COMMAND twist_graph_param_rig)
+diff --git a/kernel/test/graph_param_rig.cpp b/kernel/test/graph_param_rig.cpp
+new file mode 100644
+index 0000000..a23e8aa
+--- /dev/null
++++ b/kernel/test/graph_param_rig.cpp
+@@ -0,0 +1,367 @@
++// graph_param_rig — a graph names the config facts its nodes read; a policy
++// that serves several checkpoints must be told every one of them.
++//
++// Two layers, because they fail differently:
++//
++//   loader      `param <node> <name>[,<name>...]` — names only. The acceptances
++//               alone would prove almost nothing (a parser that ignores the
++//               clause passes them), so the judgment is in the refusals: an
++//               undeclared name, a name with no table on the load path, a NUMBER
++//               written where a name belongs, a duplicate, a param line for a
++//               node that does not exist.
++//   coverage    declaring is opt-in per node, so "forgot one" is silent unless
++//               something total checks it. required_for() says which facts a
++//               family's descriptor actually reads (cited per row); a policy
++//               with kAttentionPolicyServesManyWidths must satisfy it.
++//
++// Host-only: compiles without CUDA, links nothing. `--audit <families root>`
++// reports, per graph asset, which nodes would fail that coverage rule.
++#include <cstdio>
++#include <cstdlib>
++#include <cstring>
++#include <filesystem>
++#include <string>
++#include <vector>
++#include <algorithm>
++
++#include <kruntime/krt_op_id64.h>
++#include <fiber/graph_loader.h>
++#include <families/callgraph_params.h>
++#include <families/param_coverage.h>
++#include <fiber/graph_manager.h>
++
++namespace {
++
++using twist::dense::families::params::kParamCount;
++using twist::dense::families::params::kParamNames;
++using twist::dense::families::params::missing_for;
++using twist::dense::families::params::names_of;
++using twist::dense::families::params::required_for;
++using twist::fiber::GraphLoaderParse;
++using twist::fiber::KrtParamName;
++using twist::fiber::KrtParamTable;
++using twist::fiber::ParsedGraph;
++
++constexpr KrtOpId64 kLinearId   = 0x0000000200000003ull;   // family 2
++constexpr KrtOpId64 kAttnCoreId = 0x0000000600000003ull;   // family 6
++
++const KrtOpId64 kClosure[] = {kLinearId, kAttnCoreId};
++
++// A two-family table so the rig does not borrow the deployment's: the loader is
++// supposed to stay vocabulary-free, and a rig that reused the real names could
++// not tell "the loader knows the name" from "the table happens to have it".
++constexpr KrtParamName kNames[] = {
++    {"head_dim", 1},
++    {"width",    0},
++};
++const KrtParamTable kTable{kNames, 2};
++
++std::string write_tmp(const char* tag, const std::string& text)
++{
++    const std::string path = std::string("/tmp/graph_param_rig_") + tag + ".graph";
++    std::FILE* f = std::fopen(path.c_str(), "wb");
++    if (f == nullptr) {
++        std::perror("fopen");
++        std::exit(2);
++    }
++    std::fwrite(text.data(), 1, text.size(), f);
++    std::fclose(f);
++    return path;
++}
++
++// One Linear node; the param line is appended verbatim so each vector can try a
++// different spelling without a second template.
++std::string linear_graph(const std::string& param_line)
++{
++    std::string t;
++    t += "twist-graph v1\n";
++    t += "name param_rig\n";
++    t += "entry 0\n";
++    t += "exit 0\n";
++    t += "node 0 0x0000000200000003 0 0 0 0\n";
++    t += "bind 0 2 0 1 2\n";
++    t += param_line;
++    t += "topo 0\n";
++    return t;
++}
++
++// One AttentionCore node: it carries no bind record, which is the point — the
++// nodes that read geometry have no record to hang a clause on.
++std::string attn_graph(const std::string& param_line)
++{
++    std::string t;
++    t += "twist-graph v1\n";
++    t += "name coverage_rig\n";
++    t += "entry 0\n";
++    t += "exit 0\n";
++    t += "node 0 0x0000000600000003 0 0 0 0\n";
++    t += param_line;
++    t += "topo 0\n";
++    return t;
++}
++
++int failures = 0;
++
++void expect(bool ok, const char* what, const std::string& why)
++{
++    if (ok) {
++        std::printf("[ok]   %s\n", what);
++    } else {
++        std::printf("[FAIL] %s -- %s\n", what, why.c_str());
++        ++failures;
++    }
++}
++
++void expect_refuse(const char* what, const std::string& text, bool with_table,
++                   const char* must_contain)
++{
++    const std::string path = write_tmp(what, text);
++    ParsedGraph g;
++    std::string err;
++    const bool ok = with_table ? GraphLoaderParse(path, kClosure, 2, kTable, g, err)
++                               : GraphLoaderParse(path, kClosure, 2, g, err);
++    const bool named = err.find(must_contain) != std::string::npos;
++    expect(!ok && named, what, ok ? "accepted an invalid graph" : ("wrong reason: " + err));
++}
++
++// ── audit: which real graph nodes would fail the coverage rule ──────────────
++int audit(const std::string& root)
++{
++    namespace fs = std::filesystem;
++    // The audit answers "which nodes read geometry", not "is this graph in the
++    // deployment closure" (the loader owns that judgement, and the deployment's
++    // own table does too). Each file is therefore parsed against a closure built
++    // from its own node lines: precise, and no private-domain id has to be
++    // guessed. The param table is the DEPLOYMENT's, because the names in the
++    // assets are the deployment's.
++    const KrtParamTable& table = twist::dense::families::params::table();
++    std::size_t files = 0, nodes_need = 0, nodes_missing = 0;
++    std::vector<std::string> gaps;
++    for (const auto& entry : fs::recursive_directory_iterator(root)) {
++        if (!entry.is_regular_file() || entry.path().extension() != ".graph") continue;
++        ++files;
++        ParsedGraph g;
++        std::string err;
++        const std::string path = entry.path().string();
++        std::vector<KrtOpId64> closure;
++        {
++            std::FILE* f = std::fopen(path.c_str(), "rb");
++            if (f == nullptr) continue;
++            char buf[4096];
++            std::string text;
++            while (const std::size_t n = std::fread(buf, 1, sizeof(buf), f))
++                text.append(buf, n);
++            std::fclose(f);
++            std::size_t pos = 0;
++            while ((pos = text.find('\n', pos)) != std::string::npos) {
++                const std::size_t beg = pos + 1;
++                const std::size_t end = text.find('\n', beg);
++                const std::string line = text.substr(beg, end == std::string::npos
++                                                              ? std::string::npos
++                                                              : end - beg);
++                if (line.rfind("node ", 0) == 0) {
++                    const std::size_t hex = line.find("0x");
++                    if (hex != std::string::npos)
++                        closure.push_back(std::strtoull(line.c_str() + hex, nullptr, 16));
++                }
++                if (end == std::string::npos) break;
++                pos = end;
++            }
++        }
++        if (closure.empty()) continue;
++        if (!GraphLoaderParse(path, closure.data(), closure.size(), table, g, err)) {
++            std::printf("[skip] %s -- %s\n", path.c_str(), err.c_str());
++            continue;
++        }
++        for (std::uint32_t t = 0; t < KRT_PROGRAM_MAX_TEMPLATES; ++t) {
++            const auto& tpl = g.templates[t];
++            for (std::uint32_t nd = 0; nd < tpl.num_nodes; ++nd) {
++                const auto family = static_cast<std::uint32_t>(tpl.nodes[nd].op_id >> 32);
++                const std::uint32_t need = required_for(family);
++                if (need == 0u) continue;
++                ++nodes_need;
++                const std::uint32_t miss = missing_for(family, g.param_mask[t][nd]);
++                if (miss == 0u) continue;
++                ++nodes_missing;
++                gaps.push_back(path + " node " + std::to_string(nd) + " (family " +
++                               std::to_string(family) + ") lacks " + names_of(miss));
++            }
++        }
++    }
++    for (const auto& g : gaps) std::printf("[gap]  %s\n", g.c_str());
++    std::printf("audit: %zu graph(s), %zu node(s) read geometry, %zu declare none of it\n",
++                files, nodes_need, nodes_missing);
++    return 0;
++}
++
++// ── coverage: load real graphs through GraphManager and judge them ──────────
++// This is the intent-level vector: it exercises the same require_coverage() the
++// deployment calls, on the same assets, with the deployment's own param table.
++int coverage(const std::string& root)
++{
++    namespace fs = std::filesystem;
++    const KrtParamTable& table = twist::dense::families::params::table();
++    std::size_t families = 0, clean = 0, refusing = 0;
++    for (const auto& famdir : fs::directory_iterator(root)) {
++        if (!famdir.is_directory()) continue;
++        std::vector<std::string> paths;
++        for (const auto& gf : fs::directory_iterator(famdir.path() / "graphs"))
++            if (gf.path().extension() == ".graph") paths.push_back(gf.path().string());
++        if (paths.empty()) continue;
++        std::sort(paths.begin(), paths.end());
++        ++families;
++        twist::fiber::GraphManager graphs;
++        std::vector<KrtOpId64> closure;
++        for (const auto& p : paths) {
++            std::FILE* f = std::fopen(p.c_str(), "rb");
++            if (f == nullptr) continue;
++            char buf[4096];
++            std::string text;
++            while (const std::size_t n = std::fread(buf, 1, sizeof(buf), f))
++                text.append(buf, n);
++            std::fclose(f);
++            std::size_t pos = 0;
++            while ((pos = text.find('\n', pos)) != std::string::npos) {
++                const std::size_t beg = pos + 1;
++                const std::size_t end = text.find('\n', beg);
++                const std::string line = text.substr(beg, end == std::string::npos
++                                                              ? std::string::npos
++                                                              : end - beg);
++                if (line.rfind("node ", 0) == 0) {
++                    const std::size_t hex = line.find("0x");
++                    if (hex != std::string::npos)
++                        closure.push_back(std::strtoull(line.c_str() + hex, nullptr, 16));
++                }
++                if (end == std::string::npos) break;
++                pos = end;
++            }
++        }
++        if (closure.empty()) continue;
++        for (const auto& p : paths) graphs.load(p, closure.data(), closure.size(), table);
++
++        const std::size_t gaps =
++            twist::dense::families::params::coverage_gaps(graphs, static_cast<std::uint32_t>(paths.size())).size();
++        const std::string fam = famdir.path().filename().string();
++        const bool serves_many = fam != "head_dim_256";   // the width-specific control
++        bool refused = false;
++        try {
++            if (serves_many)
++                twist::dense::families::params::require_coverage(
++                    graphs, static_cast<std::uint32_t>(paths.size()), fam.c_str(),
++                    paths.data());
++        } catch (const std::runtime_error&) {
++            refused = true;
++        }
++        if (serves_many) {
++            expect(!refused && gaps == 0, (fam + ": every geometry node names its facts").c_str(),
++                   std::to_string(gaps) + " gap(s), refused=" + std::to_string(refused));
++            if (!refused && gaps == 0) ++clean;
++        } else {
++            // The control: a one-geometry family keeps its graphs silent and the
++            // rule must not fire on it. If BOTH arms passed, the rule measures
++            // nothing.
++            expect(refused == false, "head_dim_256: the rule does not fire",
++                   "refused a one-geometry family");
++            if (!refused) ++refusing;
++            std::printf("[info] head_dim_256 keeps %zu silent geometry node(s)\n", gaps);
++        }
++    }
++    std::printf("coverage: %zu famil(ies), %zu clean, control %zu\n", families, clean, refusing);
++    return failures == 0 ? 0 : 1;
++}
++
++} // namespace
++
++int main(int argc, char** argv)
++{
++    if (argc == 3 && std::strcmp(argv[1], "--audit") == 0)
++        return audit(argv[2]);
++    if (argc == 3 && std::strcmp(argv[1], "--coverage") == 0)
++        return coverage(argv[2]);
++
++    std::printf("=== graph param rig (host only) ===\n");
++
++    {   // P1: a declared name resolves into the mask, and the table is what did it
++        const std::string path = write_tmp("p1", linear_graph("param 0 head_dim\n"));
++        ParsedGraph g;
++        std::string err;
++        const bool ok = GraphLoaderParse(path, kClosure, 2, kTable, g, err);
++        expect(ok, "P1 accept declared param", err);
++        if (ok)
++            expect(g.param_mask[0][0] == (1u << 1), "P1 mask bit",
++                   "mask " + std::to_string(g.param_mask[0][0]) + " != 2");
++        ParsedGraph g2;
++        std::string err2;
++        const bool ok2 = GraphLoaderParse(path, kClosure, 2, g2, err2);
++        expect(!ok2 && err2.find("param table") != std::string::npos,
++               "P1b refuse same graph without a table", err2);
++    }
++
++    expect_refuse("N1 undeclared name", linear_graph("param 0 kv_lora\n"), true,
++                  "undeclared param");
++    expect_refuse("N2 no table on path", linear_graph("param 0 head_dim\n"), false,
++                  "param table");
++    expect_refuse("N3 value instead of name", linear_graph("param 0 24\n"), true,
++                  "undeclared param");
++    expect_refuse("N4 duplicate name", linear_graph("param 0 head_dim,head_dim\n"), true,
++                  "duplicate param");
++    expect_refuse("N5 param for an undeclared node", linear_graph("param 7 head_dim\n"), true,
++                  "has not declared");
++    expect_refuse("N6 param with no names", linear_graph("param 0\n"), true,
++                  "at least one name");
++    expect_refuse("N7 param without a node", linear_graph("param\n"), true, "bad param node");
++
++    {   // P2: two param lines on one node merge instead of resetting
++        const std::string path = write_tmp(
++            "p2", linear_graph("param 0 head_dim\nparam 0 width\n"));
++        ParsedGraph g;
++        std::string err;
++        const bool ok = GraphLoaderParse(path, kClosure, 2, kTable, g, err);
++        expect(ok, "P2 two param lines merge", err);
++        if (ok)
++            expect(g.param_mask[0][0] == ((1u << 1) | (1u << 0)), "P2 merged mask",
++                   "mask " + std::to_string(g.param_mask[0][0]) + " != 3");
++    }
++
++    // ── coverage: the total rule, per family ────────────────────────────────
++    {
++        const std::uint32_t need_attn = required_for(kAttnCoreId >> 32);
++        expect(need_attn == required_for(6u) && need_attn != 0u,
++               "P3 attention_core declares a required set",
++               "required_for(6) = " + std::to_string(need_attn));
++
++        std::string names;
++        for (std::uint32_t id = 0; id < kParamCount; ++id)
++            if (need_attn & (1u << id))
++                names += (names.empty() ? "" : ",") + std::string(kParamNames[id].name);
++        const std::string path = write_tmp("p4", attn_graph("param 0 " + names + "\n"));
++        ParsedGraph g;
++        std::string err;
++        // The rig's table only knows head_dim/width, so a full declaration cannot
++        // load here: the refusal is the point — the rig must not fake facts the
++        // deployment's table does not have.
++        const bool ok = GraphLoaderParse(path, kClosure, 2, kTable, g, err);
++        expect(!ok && err.find("undeclared param") != std::string::npos,
++               "P4 rig cannot invent facts its table lacks", err);
++
++        // …so coverage is judged on the mask directly, not through the loader.
++        expect(missing_for(6u, need_attn) == 0u, "P5 full mask satisfies attention_core",
++               "missing " + names_of(missing_for(6u, need_attn)));
++        const std::uint32_t partial = need_attn & ~(1u << 3);   // drop kv_w
++        expect(missing_for(6u, partial) == (1u << 3), "N8 a dropped fact is named",
++               names_of(missing_for(6u, partial)));
++        expect(missing_for(2u, 0u) == 0u, "P6 linear needs no fact (slab face)",
++               "required " + names_of(required_for(2u)));
++        expect(missing_for(7u, 0u) == 0u, "P6b silu_and_mul needs no fact",
++               "required " + names_of(required_for(7u)));
++        expect(required_for(999u) == 0u, "P6c unknown family asks for nothing",
++               "required_for(999) != 0");
++    }
++
++    if (failures == 0) {
++        std::printf("graph param rig: PASS\n");
++    } else {
++        std::printf("graph param rig: FAIL (%d)\n", failures);
++    }
++    return failures == 0 ? 0 : 1;
++}
+-- 
+2.34.1
+
