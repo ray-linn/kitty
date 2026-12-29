@@ -193,3 +193,25 @@ def test_contract_copy_detects_drift(tmp_path, emitted, profile, plan):
     (dep / "families" / "attention_policy.h").write_text(stale, encoding="utf-8")
     ok, msg = check_contract_copy(dep, profile)
     assert not ok and "stale" in msg
+
+
+@needs_twist
+@needs_report
+def test_closure_index_agrees_with_contract_order(emitted, plan):
+    """A permutation of indices still compiles (no duplicate, right owner) and
+    would silently map the wrong kernel onto the wrong ATen target. The only
+    cheap place to catch that is name-level agreement between the contract's
+    index order and the family's closure."""
+    fam = family_dir_name(plan)
+    dep = emitted / "deploy_policy" / plan.deployment
+    contracts = (dep / "contracts" / "supported_ops.h").read_text(encoding="utf-8")
+    enum_body = contracts.split("enum class KrtOpId : KrtOpId64 {", 1)[1].split("};", 1)[0]
+    order = [m.group(1) for m in re.finditer(r"^\s*(\w+)\s*=", enum_body, re.M)]
+
+    ops_h = (dep / "families" / fam / f"{fam}_ops.h").read_text(encoding="utf-8")
+    entries = re.findall(r"kSupportedOps\[(\d+)\],\s*//\s*(\w+)", ops_h)
+    assert entries, "closure is empty"
+    for idx, name in entries:
+        assert int(idx) < len(order), f"index {idx} outside contract"
+        assert order[int(idx)] == name, (
+            f"closure maps {name} to kSupportedOps[{idx}], contract has {order[int(idx)]}")
