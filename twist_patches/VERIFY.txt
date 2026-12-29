@@ -92,3 +92,24 @@ git am 顺序：0006 单独落（0001–0005 已不在远端，见下）
 资产：12 张图补 58 条 param 行；5 个 policy 打 flag；head_dim_256 明写故意不设
 未覆盖：MLA 的 latent 宽度不在 DenseGeom（qkv_w/kv_w 是 GQA 算术），mla 族要自己的
   name->id 行（kv_lora_rank / qk_rope_dim）与成对 solver，本补丁把表留成"属族"的形态。
+
+=== 0006 (8ee8a51 基线重做版, 分支 param-claims-0005 / 7899478) ===
+用户要求"006 重做到 8ee8a51"（服务端 twist-op-race 的 tip = 我们 0005 的 tip）。
+当天远端被改写两次（曾出现 27a70e0 一串，又回到 8ee8a51），故不 force push，改推独立分支。
+
+基线差异：8ee8a51 树上 families/callgraph_dsl.h 与 devtool/callgraph/ 都还在（0003/0005 产物），
+所以 DSL 这一侧要改：append_binds 不再发 `:`，新增 append_params 发独立 `param <node> names` 行，
+Graph 构造新增 (table, required) 两个可选参数，发射集 = 作者声明 ∪ required_for(family) 的事实名。
+生成器（devtool/callgraph/dense_graphs.cu）装上 params::table() 与 &params::required_for，
+--check 的解析改用带表的 GraphLoaderParse 生产签名（否则声明会被当成"无表可验"拒掉）。
+
+为什么不挂在 bind 行：bind_node 只认 KRT_OP_LINEAR 与 KRT_OP_FUSED_ADD_RMSNORM（dense_resources.h），
+真正读几何的 rope / attention_core / store_kvcache 根本没有 bind 记录，没地方挂。
+
+判据（host-only，无 GPU）：
+  twist_callgraph_gen --check deploy_policy/dense_llm/families -> 28/28（14 parse + 14 token-identical）
+  twist_callgraph_gen --selftest                               -> 9/9
+  twist_graph_param_rig                                         -> 11/11 PASS
+  --audit   -> 14 图、58 个读几何节点、0 个什么都不声明
+  --coverage -> 7 族里 6 族干净，head_dim_256 作对照（规则不触发）
+12 张图资产由生成器重生成（非手改），保证 --check 的 token-identical 成立。

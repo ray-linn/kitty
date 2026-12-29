@@ -1,79 +1,91 @@
-From 1cf204655d2f0b6b9dd9ef23a007e21e59cda1a8 Mon Sep 17 00:00:00 2001
+From 78994780d5af6f997877b877178b11d0cdf87592 Mon Sep 17 00:00:00 2001
 From: octo <octo@localhost>
-Date: Tue, 29 Dec 2026 10:45:23 +0800
-Subject: [PATCH] =?UTF-8?q?callgraph:=20=E5=9B=BE=E9=87=8C=E5=A3=B0?=
- =?UTF-8?q?=E6=98=8E=E9=85=8D=E7=BD=AE=E4=BA=8B=E5=AE=9E=EF=BC=88param=20?=
- =?UTF-8?q?=E8=A1=8C=EF=BC=89+=20=E8=B7=A8=20checkpoint=20=E6=97=8F?=
- =?UTF-8?q?=E7=9A=84=E8=A6=86=E7=9B=96=E5=88=A4=E6=8D=AE?=
+Date: Tue, 29 Dec 2026 10:52:04 +0800
+Subject: [PATCH] dense_llm: graphs declare their config facts, and the policy
+ must serve them
 MIME-Version: 1.0
 Content-Type: text/plain; charset=UTF-8
 Content-Transfer-Encoding: 8bit
 
-图里只能写名字，不能写数：一张带数字的图就是在 config -> facts -> DenseGeom
-旁边另立一个求解器，而两个求解器总会漂移，且说不清某次运行用的是哪个。
+A graph that reads geometry (rope / attention_core / store_kvcache descriptors)
+now names the config facts it depends on, in a `param <node> <name>[,...]` line of
+its own — the name, never the value. The value still comes from exactly one place:
+config -> facts -> DenseGeom. So a graph never becomes a second solver.
 
-格式（v1 增加一行，不改已有行）：
-  param <node> <name>[,<name>...]
-为什么要独立一行而不是挂在 bind 上：bind 词是 deployment 私有的槽词表，而真正
-读几何的节点（rope / attention_core / store_kvcache）根本没有绑定记录；把声明
-挂在 bind 上等于把它绑到一张与它无关的表。
+Why a line of its own rather than a `:` clause on the bind line: bind words are the
+deployment's private slot vocabulary, and `bind_node` (plugin/dense_resources.h)
+accepts exactly two families (linears and the fused add+rmsnorm). The three nodes
+that actually read geometry carry no bind record at all, so there is nowhere to
+hang a clause on them.
 
-依赖判据（families/callgraph_params.h）：哪个算子族真的把配置几何写进节点描述符，
-每一行都标了出处行号（rmsnorm 读 gm_.width、rope 读 k_off/qkv_w/q_heads、
-store 读 kv_w/qkv_w、attention_core 读 qkv_w/q_w 与 1/sqrt(head_dim)）；
-linear / silu_and_mul 读不到几何，因为矩阵面来自已加载的 slab。
+The dependency table is per-family, not per-checkpoint (families/callgraph_params.h):
+FUSED_ADD_RMSNORM -> width; ROPE -> head_dim,qkv_w,q_heads,kv_heads;
+STORE_KVCACHE -> head_dim,qkv_w,kv_w,q_heads;
+ATTENTION_CORE -> head_dim,qkv_w,kv_w,q_heads,kv_heads; LINEAR and SILU_AND_MUL -> none
+(their matrix face is a binding-time placeholder, see slab_matrix_dims). Each row is
+justified by the descriptor that reads it (dense_host_plane.cu:1035 / 1237-1249 /
+1286-1300 / 1334-1338).
 
-覆盖判据（families/param_coverage.h）：per-node 声明是 opt-in 的，漏写不会报错，
-所以需要一个总量判据——policy 声明 kAttentionPolicyServesManyWidths 时，凡读几何
-的节点都必须写明它读的事实，少一个就点名拒；只服务一种几何的族（head_dim_256）
-不设此位，图保持沉默，判据不许误伤它。
+Two things are enforced now, by ONE implementation shared between the loader and the
+devtool (families/param_coverage.h: coverage_gaps / require_coverage):
+  - at load, a node that reads geometry but names no fact is refused by name;
+  - across checkpoints, a family that is deployed for more than one checkpoint shape
+    (kAttentionPolicyServesManyWidths) must declare for every geometry node, so
+    "one family per checkpoint" can never be used as an escape hatch. A family that
+    really is single-shape (head_dim_256) says so by not setting the flag, and the
+    rule does not touch it.
 
-实测（本机无 GPU，host-only）：
-  twist_graph_param_rig           11/11 PASS（P1/P1b/P2/P3/P4/P5/P6/P6b/P6c + N1..N8）
-  --coverage deploy_policy/dense_llm/families
-        6 个跨 checkpoint 族全部干净（gqa/qk_norm/softcap/sliding_window/
-        query_pre_attn_scalar/gpt_neox），head_dim_256 作为对照不触发（12 个
-        沉默节点），两侧都不能空过
-  --audit 同一批资产：14 张图、58 个读几何节点；补声明前 58 个全缺，补后只剩
-        head_dim_256 的 12 个（故意沉默）
-资产改动：12 张图补 58 条 param 行；5 个 policy 打上 kAttentionPolicyServesManyWidths，
-head_dim_256 明写"故意不设"。
+The generator side completes the declarations by construction: callgraph_dsl's Graph
+takes the deployment table plus its required-for-family function, and emits the union
+of the author's names and the family's required set. Forgetting one stops being
+something an author can do.
+
+Measured (host-only, no GPU):
+  twist_callgraph_gen --check deploy_policy/dense_llm/families  -> 28/28 (14 parses +
+      14 token-identical), rc=0
+  twist_callgraph_gen --selftest                               -> 9/9
+  twist_graph_param_rig                                         -> 11/11 PASS
+  twist_graph_param_rig --audit deploy_policy/dense_llm/families -> 14 graphs, 58 nodes
+      read geometry, 0 declare none
+  twist_graph_param_rig --coverage ...                          -> 6 families clean,
+      head_dim_256 as the control (rule does not fire)
+
+12 graph assets regenerated from the DSL (not hand-edited) so --check stays identical.
 ---
  .../dense_llm/families/attention_policy.h     |   6 +
- .../dense_llm/families/callgraph_params.h     | 194 +++++++++
- .../gpt_neox/graphs/graph_decode.graph        |   3 +
- .../gpt_neox/graphs/graph_prefill.graph       |   3 +
+ .../dense_llm/families/callgraph_dsl.h        |  66 +++-
+ .../dense_llm/families/callgraph_params.h     | 112 +++++-
+ .../gpt_neox/graphs/graph_decode.graph        |  28 +-
+ .../gpt_neox/graphs/graph_prefill.graph       |  66 +---
  .../dense_llm/families/gqa/gqa_policy.h       |   5 +-
- .../families/gqa/graphs/graph_decode.graph    |   6 +
- .../families/gqa/graphs/graph_prefill.graph   |   6 +
+ .../families/gqa/graphs/graph_decode.graph    |  48 +--
+ .../families/gqa/graphs/graph_prefill.graph   | 102 +-----
+ .../head_dim_256/graphs/graph_decode.graph    |  34 +-
+ .../head_dim_256/graphs/graph_prefill.graph   |  44 +--
  .../head_dim_256/head_dim_256_policy.h        |   3 +
- .../dense_llm/families/param_coverage.h       |  81 ++++
- .../qk_norm/graphs/graph_decode.graph         |   5 +
- .../qk_norm/graphs/graph_prefill.graph        |   5 +
+ .../dense_llm/families/param_coverage.h       |  81 +++++
+ .../qk_norm/graphs/graph_decode.graph         |  49 +--
+ .../qk_norm/graphs/graph_prefill.graph        |  91 +----
  .../families/qk_norm/qk_norm_policy.h         |   5 +-
- .../graphs/graph_decode.graph                 |   5 +
- .../graphs/graph_prefill.graph                |   5 +
+ .../graphs/graph_decode.graph                 |  35 +-
+ .../graphs/graph_prefill.graph                |  45 +--
  .../query_pre_attn_scalar_policy.h            |   5 +-
- .../sliding_window/graphs/graph_decode.graph  |   5 +
- .../sliding_window/graphs/graph_prefill.graph |   5 +
+ .../sliding_window/graphs/graph_decode.graph  |  35 +-
+ .../sliding_window/graphs/graph_prefill.graph |  44 +--
  .../sliding_window/sliding_window_policy.h    |   5 +-
- .../softcap/graphs/graph_decode.graph         |   5 +
- .../softcap/graphs/graph_prefill.graph        |   5 +
+ .../softcap/graphs/graph_decode.graph         |  34 +-
+ .../softcap/graphs/graph_prefill.graph        |  44 +--
  .../families/softcap/softcap_policy.h         |   5 +-
- .../dense_llm/plugin/dense_resources.h        |  20 +-
- kernel/fiber/graph_loader.cpp                 |  92 ++++-
- kernel/fiber/graph_loader.h                   |  59 +++
- kernel/fiber/graph_manager.h                  |  15 +
- kernel/fiber/host/graph_manager_host.cpp      |  30 ++
- kernel/test/CMakeLists.txt                    |  16 +
- kernel/test/graph_param_rig.cpp               | 367 ++++++++++++++++++
- 28 files changed, 954 insertions(+), 12 deletions(-)
- create mode 100644 deploy_policy/dense_llm/families/callgraph_params.h
+ .../dense_llm/plugin/dense_resources.h        |  17 +-
+ devtool/callgraph/dense_graphs.cu             |  25 +-
+ kernel/fiber/graph_loader.cpp                 | 108 +++---
+ kernel/fiber/graph_loader.h                   |  12 +-
+ kernel/test/graph_param_rig.cpp               | 322 +++++++++++++++---
+ 29 files changed, 833 insertions(+), 643 deletions(-)
  create mode 100644 deploy_policy/dense_llm/families/param_coverage.h
- create mode 100644 kernel/test/graph_param_rig.cpp
 
 diff --git a/deploy_policy/dense_llm/families/attention_policy.h b/deploy_policy/dense_llm/families/attention_policy.h
-index 3c28edb..7426011 100644
+index 0086b06..c9ae6a3 100644
 --- a/deploy_policy/dense_llm/families/attention_policy.h
 +++ b/deploy_policy/dense_llm/families/attention_policy.h
 @@ -35,6 +35,12 @@ namespace families {
@@ -89,67 +101,178 @@ index 3c28edb..7426011 100644
  };
  
  // One attention policy's static description. Strings and arrays have static
+diff --git a/deploy_policy/dense_llm/families/callgraph_dsl.h b/deploy_policy/dense_llm/families/callgraph_dsl.h
+index 6be81cb..3b51af6 100644
+--- a/deploy_policy/dense_llm/families/callgraph_dsl.h
++++ b/deploy_policy/dense_llm/families/callgraph_dsl.h
+@@ -38,6 +38,7 @@
+ 
+ #include <kruntime/krt_op_id64.h>
+ #include <twist/graph_limits.h>
++#include <fiber/graph_loader.h>   // fiber::KrtParamTable — the deployment vocabulary
+ #include <twist/program_types.h>
+ 
+ #include "../contracts/supported_ops.h"
+@@ -124,8 +125,15 @@ class Dag;
+ // A graph whose module_domain is 0 (public ops only) carries no `module` line.
+ class Graph {
+ public:
++    // The deployment's vocabulary + its per-family required set. Both null by
++    // default: a graph can declare params by hand (params()), but a GENERATOR
++    // should install the table so the declarations are complete by construction —
++    // "forgot one" is then not a thing an author can do.
++    using RequiredFn = std::uint32_t (*)(std::uint32_t family);
+     Graph(std::string name, std::uint32_t module_domain, std::string module_name,
+-          const KrtOpId64* closure, std::size_t closure_count);
++          const KrtOpId64* closure, std::size_t closure_count,
++          const fiber::KrtParamTable& table = fiber::KrtParamTable(),
++          RequiredFn required = nullptr);
+     ~Graph();
+ 
+     Graph(const Graph&)            = delete;
+@@ -156,6 +164,8 @@ private:
+                                  std::uint32_t base) const;
+     void         append_binds(std::string& out, const std::vector<detail::Node>& nodes,
+                               std::uint32_t base) const;
++    void         append_params(std::string& out, const std::vector<detail::Node>& nodes,
++                               std::uint32_t base) const;
+     static std::string node_line(std::uint32_t base, std::uint32_t i, std::uint32_t n,
+                                  KrtOpId64 op);
+ 
+@@ -163,6 +173,8 @@ private:
+     std::uint32_t                               module_domain_ = 0;
+     std::string                                 module_name_;
+     std::vector<KrtOpId64>                      closure_;
++    fiber::KrtParamTable                        table_;
++    RequiredFn                                  required_ = nullptr;
+     std::vector<std::unique_ptr<detail::Template>> tpls_;
+     std::vector<std::unique_ptr<Dag>>           dags_;
+ };
+@@ -305,9 +317,10 @@ private:
+ // ── Graph ──────────────────────────────────────────────────────────────
+ inline Graph::Graph(std::string name, std::uint32_t module_domain,
+                     std::string module_name, const KrtOpId64* closure,
+-                    std::size_t closure_count)
++                    std::size_t closure_count, const fiber::KrtParamTable& table,
++                    RequiredFn required)
+     : name_(std::move(name)), module_domain_(module_domain),
+-      module_name_(std::move(module_name))
++      module_name_(std::move(module_name)), table_(table), required_(required)
+ {
+     if (closure == nullptr || closure_count == 0)
+         throw std::invalid_argument("callgraph_dsl: graph '" + name_ +
+@@ -392,18 +405,50 @@ inline void Graph::append_binds(std::string& out,
+         if (nd.words.empty()) continue;
+         out += "bind " + std::to_string(base + i);
+         for (const auto w : nd.words) out += " " + std::to_string(w);
+-        if (!nd.params.empty()) {
+-            // Names, never values: the loader resolves them against the
+-            // deployment's param table (see graph_loader.h).
+-            out += " :";
+-            for (std::size_t pi = 0; pi < nd.params.size(); ++pi)
+-                out += (pi == 0 ? "" : ",") + nd.params[pi];
+-        }
+         if (!nd.note.empty()) out += "   # " + nd.note;
+         out += "\n";
+     }
+ }
+ 
++inline void Graph::append_params(std::string& out,
++                                 const std::vector<detail::Node>& nodes,
++                                 std::uint32_t base) const
++{
++    // `param <node> <name>[,<name>...]` — a line of its own, because bind words are
++    // deployment-private slot vocabulary and the nodes that read geometry (rope /
++    // attention_core / store_kvcache) carry no record at all.
++    //
++    // The emitted set is the author's names UNION the family's required facts when
++    // a table was installed: a generator that can see the required set cannot
++    // forget one, and a hand-written graph still has to say it itself.
++    const std::uint32_t n = static_cast<std::uint32_t>(nodes.size());
++    for (std::uint32_t i = 0; i < n; ++i) {
++        const auto& nd = nodes[i];
++        std::vector<std::uint32_t> bits;   // param ids in ascending order
++        if (required_ != nullptr) {
++            std::uint32_t mask = required_(static_cast<std::uint32_t>(nd.op >> 32));
++            for (std::uint32_t id = 0; id < 32u; ++id)
++                if (mask & (1u << id)) bits.push_back(id);
++        }
++        std::vector<std::string> names;
++        if (!table_.empty())
++            for (std::uint32_t id : bits)
++                for (std::size_t r = 0; r < table_.count; ++r)
++                    if (table_.rows[r].id == id) names.emplace_back(table_.rows[r].name);
++        for (const std::string& extra : nd.params) {
++            bool have = false;
++            for (const std::string& s : names)
++                if (s == extra) { have = true; break; }
++            if (!have) names.push_back(extra);
++        }
++        if (names.empty()) continue;
++        out += "param " + std::to_string(base + i) + " ";
++        for (std::size_t ni = 0; ni < names.size(); ++ni)
++            out += (ni == 0 ? "" : ",") + names[ni];
++        out += "\n";
++    }
++}
++
+ inline void Graph::append_template(std::string& out, std::size_t ti,
+                                    std::uint32_t base) const
+ {
+@@ -420,6 +465,7 @@ inline void Graph::append_template(std::string& out, std::size_t ti,
+     for (std::uint32_t i = 0; i < n; ++i)
+         out += node_line(base, i, n, nodes[i].op);
+     append_binds(out, nodes, base);
++    append_params(out, nodes, base);
+     for (std::uint32_t i = 0; i + 1 < n; ++i)
+         out += "edge " + std::to_string(base + i) + " " +
+                std::to_string(base + i + 1) + "\n";
 diff --git a/deploy_policy/dense_llm/families/callgraph_params.h b/deploy_policy/dense_llm/families/callgraph_params.h
-new file mode 100644
-index 0000000..35bcffe
---- /dev/null
+index 030f437..35bcffe 100644
+--- a/deploy_policy/dense_llm/families/callgraph_params.h
 +++ b/deploy_policy/dense_llm/families/callgraph_params.h
-@@ -0,0 +1,194 @@
-+// callgraph_params.h — the dense_llm deployment's named config facts.
-+//
-+// A graph may declare that a node depends on a config fact (`bind ... :width`),
-+// but the name means nothing to the loader: the loader only asks "is this name
-+// declared". This table is where a name becomes a fact, and there is exactly
-+// one row per fact — the same discipline as one solver per derived width. Adding
-+// a fact means adding a row here AND a solver below; adding only one of the two
-+// is the drift this file exists to make impossible to miss.
-+//
-+// The values themselves are NOT stored here. They come from config -> facts ->
-+// DenseGeom, and resolve() reads them through the caller's view, so a graph can
-+// never carry a number and this table can never become a second solver.
-+#pragma once
-+
-+#include <cstdint>
-+#include <stdexcept>
-+#include <string>
-+
-+#include <kruntime/krt_op_id64.h>
+@@ -17,7 +17,8 @@
+ #include <string>
+ 
+ #include <kruntime/krt_op_id64.h>
+-#include <twist/fiber/graph_loader.h>
 +#include <kruntime/krt_op_registry.h>   // KRT_OP_* family words (the table keys)
 +#include <fiber/graph_loader.h>
-+
-+namespace twist::dense::families::params {
-+
-+// Param ids are bit positions in ParsedGraph::param_mask. Public and stable:
-+// a graph file names the string, the deployment names the id.
-+enum ParamId : std::uint32_t {
-+    kWidth   = 0,   // activation row width (hidden size)
-+    kHeadDim = 1,   // attention head width (DenseGeom::head_dim)
-+    kQkvW    = 2,   // q|k|v fused row width (DenseGeom::qkv_w)
-+    kKvW     = 3,   // k|v cache row width (DenseGeom::kv_w)
+ 
+ namespace twist::dense::families::params {
+ 
+@@ -28,15 +29,19 @@ enum ParamId : std::uint32_t {
+     kHeadDim = 1,   // attention head width (DenseGeom::head_dim)
+     kQkvW    = 2,   // q|k|v fused row width (DenseGeom::qkv_w)
+     kKvW     = 3,   // k|v cache row width (DenseGeom::kv_w)
+-    kParamCount = 4,
 +    kHeadsQ  = 4,   // query heads (DenseGeom::q_heads) — k_off/v_off derive from it
 +    kHeadsKv = 5,   // kv heads (DenseGeom::kv_heads) — same reason
 +    kParamCount = 6,
-+};
-+
-+// The names graphs write. Order must match ParamId.
-+inline constexpr fiber::KrtParamName kParamNames[kParamCount] = {
+ };
+ 
+ // The names graphs write. Order must match ParamId.
+ inline constexpr fiber::KrtParamName kParamNames[kParamCount] = {
+-    {"width",   kWidth},
 +    {"width",    kWidth},
-+    {"head_dim", kHeadDim},
+     {"head_dim", kHeadDim},
+-    {"qkv_w",   kQkvW},
+-    {"kv_w",    kKvW},
 +    {"qkv_w",    kQkvW},
 +    {"kv_w",     kKvW},
 +    {"q_heads",  kHeadsQ},
 +    {"kv_heads", kHeadsKv},
-+};
-+
-+inline constexpr fiber::KrtParamTable table() noexcept
-+{
-+    return fiber::KrtParamTable{kParamNames, kParamCount};
-+}
-+
-+// What the client hands resolve(): the four facts, already solved by DenseGeom.
-+// A field left 0 means "not available on this checkpoint", and resolve() refuses
-+// it — a zero-filled fact is the most plausible-looking wrong number there is.
-+struct Values {
+ };
+ 
+ inline constexpr fiber::KrtParamTable table() noexcept
+@@ -48,10 +53,23 @@ inline constexpr fiber::KrtParamTable table() noexcept
+ // A field left 0 means "not available on this checkpoint", and resolve() refuses
+ // it — a zero-filled fact is the most plausible-looking wrong number there is.
+ struct Values {
+-    std::uint32_t width    = 0;
+-    std::uint32_t head_dim = 0;
+-    std::uint32_t qkv_w    = 0;
+-    std::uint32_t kv_w     = 0;
 +    std::uint32_t width     = 0;
 +    std::uint32_t head_dim  = 0;
 +    std::uint32_t qkv_w     = 0;
@@ -167,38 +290,25 @@ index 0000000..35bcffe
 +    {
 +        return Values{width, head_dim, qkv_w, kv_w, q_heads, kv_heads};
 +    }
-+};
-+
-+// One param id -> its value, or a refusal naming the fact. The refusal text is
-+// the negative vector's expected message: it names WHICH fact was missing, not
-+// merely that something was.
-+inline std::uint32_t resolve(std::uint32_t id, const Values& v)
-+{
-+    switch (id) {
-+    case kWidth:
-+        if (v.width == 0) throw std::runtime_error("dense param 'width' is unsolved (0)");
-+        return v.width;
-+    case kHeadDim:
-+        if (v.head_dim == 0) throw std::runtime_error("dense param 'head_dim' is unsolved (0)");
-+        return v.head_dim;
-+    case kQkvW:
-+        if (v.qkv_w == 0) throw std::runtime_error("dense param 'qkv_w' is unsolved (0)");
-+        return v.qkv_w;
-+    case kKvW:
-+        if (v.kv_w == 0) throw std::runtime_error("dense param 'kv_w' is unsolved (0)");
-+        return v.kv_w;
+ };
+ 
+ // One param id -> its value, or a refusal naming the fact. The refusal text is
+@@ -72,12 +90,88 @@ inline std::uint32_t resolve(std::uint32_t id, const Values& v)
+     case kKvW:
+         if (v.kv_w == 0) throw std::runtime_error("dense param 'kv_w' is unsolved (0)");
+         return v.kv_w;
 +    case kHeadsQ:
 +        if (v.q_heads == 0) throw std::runtime_error("dense param 'q_heads' is unsolved (0)");
 +        return v.q_heads;
 +    case kHeadsKv:
 +        if (v.kv_heads == 0) throw std::runtime_error("dense param 'kv_heads' is unsolved (0)");
 +        return v.kv_heads;
-+    default:
-+        throw std::runtime_error("dense param id " + std::to_string(id) +
-+                                 " has no solver; add a row to callgraph_params.h");
-+    }
-+}
-+
+     default:
+         throw std::runtime_error("dense param id " + std::to_string(id) +
+                                  " has no solver; add a row to callgraph_params.h");
+     }
+ }
+ 
 +
 +// ── 依赖表：哪个算子族真的把配置几何写进节点描述符 ─────────────────────────
 +//
@@ -269,58 +379,165 @@ index 0000000..35bcffe
 +    return out;
 +}
 +
-+// Every bit a graph declares must resolve, or the graph is not loadable. Called
-+// with the deployed geom in hand; returns the number of facts checked so the
-+// caller can log "0 params" as a fact rather than assume it.
-+inline std::size_t check_mask(std::uint32_t mask, const Values& v)
-+{
-+    std::size_t n = 0;
-+    for (std::uint32_t id = 0; id < kParamCount; ++id)
-+        if (mask & (1u << id)) {
-+            (void)resolve(id, v);
-+            ++n;
-+        }
-+    constexpr std::uint32_t kAll = (1u << kParamCount) - 1u;
-+    if (mask & ~kAll)
-+        throw std::runtime_error("graph declares param bit(s) 0x" +
-+                                 std::to_string(mask & ~kAll) +
-+                                 " that this deployment does not define");
-+    return n;
-+}
-+
-+} // namespace twist::dense::families::params
+ // Every bit a graph declares must resolve, or the graph is not loadable. Called
+ // with the deployed geom in hand; returns the number of facts checked so the
+ // caller can log "0 params" as a fact rather than assume it.
 diff --git a/deploy_policy/dense_llm/families/gpt_neox/graphs/graph_decode.graph b/deploy_policy/dense_llm/families/gpt_neox/graphs/graph_decode.graph
-index 3d806d8..682df43 100644
+index 3d806d8..c78adeb 100644
 --- a/deploy_policy/dense_llm/families/gpt_neox/graphs/graph_decode.graph
 +++ b/deploy_policy/dense_llm/families/gpt_neox/graphs/graph_decode.graph
-@@ -18,8 +18,11 @@ exit 10
+@@ -1,20 +1,8 @@
+ twist-graph v1
+-# dense_llm decode (gpt_neox model family) — same parallel-residual chain and
+-# same two-template split as prefill (see gpt_neox/graphs/graph_prefill.graph
+-# for the node roles and the bind slot vocabulary); the prefill/decode duality
+-# lives in the op bodies' caller geometry, not in the graph topology.
+-#
+-#   template 0   the layer chain   nodes 0-10, repeated num_layers times
+-#   template 1   the epilogue      nodes 11-12, runs ONCE
+-#
+-# Epilogue node ids stay 11-12 across the split (they index the flat binding
+-# table and last_node).
+ name dense.decode
+ 
+-# ── template 0: the layer chain, repeated num_layers times ──
+ entry 0
+ exit 10
+-# {node_id, op_id64, payload_size, edge_start, edge_count, preds}
  node 0 0x0000001900000003 0 0 1 0
  node 1 0x0000000200000003 0 1 1 1
  node 2 0x0000000c00000003 0 2 1 1
+@@ -26,10 +14,13 @@ node 7 0x0000000200000003 0 7 1 1
+ node 8 0x0000002b00000003 0 8 1 1
+ node 9 0x0000000200000003 0 9 1 1
+ node 10 0x0000000e00000003 0 0 0 1
+-bind 1 2 3 1 1 8            # qkv:  ln1(x)->proj -> qkv   via w_qkv (+ q|k|v bias 8)
+-bind 5 2 2 3 2 12           # o:    attn_out -> proj      via w_o (+ o bias 12)
+-bind 7 2 5 4 11             # up:   ln2(x)->act -> gate_up via w_up (dense MLP, no bias)
+-bind 9 2 4 5 4              # down: gate_up -> act        via w_down (no bias)
++bind 1 2 3 1 1 8   # qkv: ln1(x)->proj -> qkv via w_qkv (+ q|k|v bias)
++bind 5 2 2 3 2 12   # o: attn_out -> proj via w_o (+ o bias)
++bind 7 2 5 4 11   # up: ln2(x)->act -> gate_up via w_up (dense MLP, no bias)
++bind 9 2 4 5 4   # down: gate_up -> act via w_down (no bias)
 +param 2 head_dim,qkv_w,q_heads,kv_heads
- node 3 0x0000000500000003 0 3 1 1
 +param 3 head_dim,qkv_w,kv_w,q_heads
- node 4 0x0000000600000003 0 4 1 1
 +param 4 head_dim,qkv_w,kv_w,q_heads,kv_heads
- node 5 0x0000000200000003 0 5 1 1
- node 6 0x0000001900000003 0 6 1 1
- node 7 0x0000000200000003 0 7 1 1
+ edge 0 1
+ edge 1 2
+ edge 2 3
+@@ -41,13 +32,12 @@ edge 7 8
+ edge 8 9
+ edge 9 10
+ topo 0 1 2 3 4 5 6 7 8 9 10
+-
+-# ── template 1: the epilogue, repeated ONCE ──
+ template
++
+ entry 11
+ exit 12
+ node 11 0x0000001900000003 0 0 1 0
+ node 12 0x0000000200000003 0 0 0 1
+-bind 12 2 3 6 10           # lm_head (epilogue): proj -> logits via w_lm_head
++bind 12 2 3 6 10   # lm_head: proj -> logits via w_lm_head
+ edge 11 12
+ topo 11 12
 diff --git a/deploy_policy/dense_llm/families/gpt_neox/graphs/graph_prefill.graph b/deploy_policy/dense_llm/families/gpt_neox/graphs/graph_prefill.graph
-index 8f4e2e5..416ddb4 100644
+index 8f4e2e5..2471341 100644
 --- a/deploy_policy/dense_llm/families/gpt_neox/graphs/graph_prefill.graph
 +++ b/deploy_policy/dense_llm/families/gpt_neox/graphs/graph_prefill.graph
-@@ -53,8 +53,11 @@ exit 10
+@@ -1,55 +1,8 @@
+ twist-graph v1
+-# dense_llm prefill (gpt_neox model family) — the GPT-NeoX parallel-residual
+-# chain as TWO templates:
+-#
+-#   template 0   the layer chain   nodes 0-10, repeated num_layers times
+-#   template 1   the epilogue      nodes 11-12, runs ONCE
+-#
+-# GPT-NeoX is the PARALLEL-RESIDUAL family: both norms read the layer input x
+-# (not the post-attention stream), and the layer commit is a three-way add:
+-#
+-#   attn = o_proj(attention(partial_rope(qkv(ln1(x)))))
+-#   mlp  = down(gelu(up(ln2(x))))
+-#   x    = x + attn + mlp
+-#
+-# That is a different topology from the serial dense chain
+-# (families/gqa/graphs), not the same graph with renamed nodes: nodes 0/6
+-# read x, nodes 5/9 write proj/act, and node 10 (add3) commits x.
+-#
+-# op_id64 = family<<32 | ns<<16 | tag<<8 | dtype (ns=0 twist home, dtype=3
+-# bf16). Layer loop = walker pass wrap (num_layers from the loaded model);
+-# decode loop = the fiber state machine (DecideLoop). Graph = one call.
+-# Node roles:
+-#   0 layernorm(25)          input_layernorm: x -> proj
+-#   1 linear(2)              qkv projection: proj -> qkv (+ q|k|v bias)
+-#   2 rope(12)               partial rotary of q/k (rotary_pct), in place
+-#   3 store_kvcache(5)       k/v rows -> flat cache slots [0, P)
+-#   4 attention_core(6)      causal softmax(QK)V over cache prefix
+-#   5 linear(2)              o projection: attn_out -> proj (+ o bias)
+-#   6 layernorm(25)          post_attention_layernorm: x -> act
+-#   7 linear(2)              up projection: act -> gate_up (dense MLP, no gate)
+-#   8 gelu_unary(43)         erf-exact GELU, gate_up in place
+-#   9 linear(2)              down projection: gate_up -> act
+-#  10 add3(14)               layer commit: x = x + proj + act
+-#  11 layernorm(25)          EPILOGUE final norm: x -> proj
+-#  12 linear(2)              EPILOGUE lm_head: proj -> logits
+-#
+-# bind — graph-as-data binding records (contracts/bind_schema.h v3):
+-#   linear(2):   bind <node> 2 <in_plane> <out_plane> <w_slot> [bias_slot]
+-#   仅声明槽引用；所有几何由加载的模型派生，不接受形状字段。
+-#   planes:  0=x 1=qkv 2=attn_out 3=proj 4=gate_up 5=act 6=logits
+-#   weights: 0=attn_norm 1=qkv 2=o 3=gate_up 4=down 5=post_norm 6=q_norm
+-#            7=k_norm 8=qkv_bias 9=final_norm 10=lm_head 11=up 12=o_bias
+-#   layernorm(25) / gelu_unary(43) / add3(14) have no bind vocabulary in v3;
+-#   an unbound node is skipped by bind_graph_nodes and its planes are the
+-#   family handler's contract (gpt_neox_commands.cpp refuses those families
+-#   until their descriptors exist — a load is not a silent wrong answer).
+ name dense.prefill
+ 
+-# ── template 0: the layer chain, repeated num_layers times ──
+ entry 0
+ exit 10
+-# {node_id, op_id64, payload_size, edge_start, edge_count, preds}
  node 0 0x0000001900000003 0 0 1 0
  node 1 0x0000000200000003 0 1 1 1
  node 2 0x0000000c00000003 0 2 1 1
+@@ -61,10 +14,13 @@ node 7 0x0000000200000003 0 7 1 1
+ node 8 0x0000002b00000003 0 8 1 1
+ node 9 0x0000000200000003 0 9 1 1
+ node 10 0x0000000e00000003 0 0 0 1
+-bind 1 2 3 1 1 8            # qkv:  ln1(x)->proj -> qkv   via w_qkv (+ q|k|v bias 8)
+-bind 5 2 2 3 2 12           # o:    attn_out -> proj      via w_o (+ o bias 12)
+-bind 7 2 5 4 11             # up:   ln2(x)->act -> gate_up via w_up (dense MLP, no bias)
+-bind 9 2 4 5 4              # down: gate_up -> act        via w_down (no bias)
++bind 1 2 3 1 1 8   # qkv: ln1(x)->proj -> qkv via w_qkv (+ q|k|v bias)
++bind 5 2 2 3 2 12   # o: attn_out -> proj via w_o (+ o bias)
++bind 7 2 5 4 11   # up: ln2(x)->act -> gate_up via w_up (dense MLP, no bias)
++bind 9 2 4 5 4   # down: gate_up -> act via w_down (no bias)
 +param 2 head_dim,qkv_w,q_heads,kv_heads
- node 3 0x0000000500000003 0 3 1 1
 +param 3 head_dim,qkv_w,kv_w,q_heads
- node 4 0x0000000600000003 0 4 1 1
 +param 4 head_dim,qkv_w,kv_w,q_heads,kv_heads
- node 5 0x0000000200000003 0 5 1 1
- node 6 0x0000001900000003 0 6 1 1
- node 7 0x0000000200000003 0 7 1 1
+ edge 0 1
+ edge 1 2
+ edge 2 3
+@@ -76,16 +32,12 @@ edge 7 8
+ edge 8 9
+ edge 9 10
+ topo 0 1 2 3 4 5 6 7 8 9 10
+-
+-# ── template 1: the epilogue, repeated ONCE ──
+-# The bare `template` keyword is what closes template 0 and opens this one
+-# (graph_loader.cpp); the walker's template advance is the cross-template
+-# edge (10 -> 11).
+ template
++
+ entry 11
+ exit 12
+ node 11 0x0000001900000003 0 0 1 0
+ node 12 0x0000000200000003 0 0 0 1
+-bind 12 2 3 6 10           # lm_head (epilogue): proj -> logits via w_lm_head
++bind 12 2 3 6 10   # lm_head: proj -> logits via w_lm_head
+ edge 11 12
+ topo 11 12
 diff --git a/deploy_policy/dense_llm/families/gqa/gqa_policy.h b/deploy_policy/dense_llm/families/gqa/gqa_policy.h
 index ffe7e88..68d4a56 100644
 --- a/deploy_policy/dense_llm/families/gqa/gqa_policy.h
@@ -338,79 +555,359 @@ index ffe7e88..68d4a56 100644
  
  // The A-side command handler (plugin-side TU:
 diff --git a/deploy_policy/dense_llm/families/gqa/graphs/graph_decode.graph b/deploy_policy/dense_llm/families/gqa/graphs/graph_decode.graph
-index 441d0f2..be4e062 100644
+index 441d0f2..66d6a77 100644
 --- a/deploy_policy/dense_llm/families/gqa/graphs/graph_decode.graph
 +++ b/deploy_policy/dense_llm/families/gqa/graphs/graph_decode.graph
-@@ -21,8 +21,11 @@ exit 9
+@@ -1,23 +1,8 @@
+ twist-graph v1
+-# dense_llm decode — same chain and same two-template split as prefill
+-# (see graph_prefill.graph for the reasoning and the node roles); the
+-# prefill/decode duality lives in the op bodies' caller geometry (KV
+-# provenance: one token per request over its cache slice at position
+-# prompt_len + decode_steps — see ops/dense_ops.cuh), not in the graph
+-# topology. Decode loop = the fiber state machine (DecideLoop); the layer
+-# loop (template 0, num_layers from the loaded model) is the walker's pass wrap.
+-#
+-#   template 0   the layer chain   nodes 0-9, repeated num_layers times
+-#   template 1   the epilogue      nodes 10-11, runs ONCE
+-#
+-# 尾声独立成模板，避免每层的尾声空调用；层数不在 graph 中声明。
+-# 尾声 node ids 保持 10-11，用于索引绑定表与 last_node。
+ name dense.decode
+ 
+-# ── template 0: the layer chain, repeated num_layers times ──
+ entry 0
+ exit 9
+-# {node_id, op_id64, payload_size, edge_start, edge_count, preds}
  node 0 0x0000000300000003 0 0 1 0
  node 1 0x0000000200000003 0 1 1 1
  node 2 0x0000000c00000003 0 2 1 1
-+param 2 head_dim,qkv_w,q_heads,kv_heads
- node 3 0x0000000500000003 0 3 1 1
-+param 3 head_dim,qkv_w,kv_w,q_heads
- node 4 0x0000000600000003 0 4 1 1
-+param 4 head_dim,qkv_w,kv_w,q_heads,kv_heads
- node 5 0x0000000200000003 0 5 1 1
- node 6 0x0000000300000003 0 6 1 1
+@@ -28,18 +13,17 @@ node 6 0x0000000300000003 0 6 1 1
  node 7 0x0000000200000003 0 7 1 1
-@@ -35,9 +38,11 @@ node 9 0x0000000200000003 0 0 0 1
- # dispatch switches on, not the opid64s above); see graph_prefill.graph
- # for the formats and slot vocabulary.
- bind 0 3 0 0                # input norm: x    in place via w_attn_norm
+ node 8 0x0000000700000003 0 8 1 1
+ node 9 0x0000000200000003 0 0 0 1
+-# bind — the node binding record (graph-as-data, decoupling Phase 1);
+-# identical records to prefill (same chain, same planes/weights — the
+-# graphs are data: this file states it, no dispatch code assumes it).
+-# Two vocabularies (linear 2, rmsnorm 3 — the family numbers the
+-# dispatch switches on, not the opid64s above); see graph_prefill.graph
+-# for the formats and slot vocabulary.
+-bind 0 3 0 0                # input norm: x    in place via w_attn_norm
+-bind 1 2 0 1 1 8            # qkv:     x      -> qkv     via w_qkv (+ q|k|v bias)
+-bind 5 2 2 3 2 12           # o:       attn_out -> proj   via w_o (+ o bias, slot 12)
+-bind 6 3 3 5                # post norm: proj in place via w_post_norm
+-bind 7 2 3 4 3 13           # gate_up: proj   -> gate_up via w_gate_up (+ gate|up bias, slot 13)
+-bind 9 2 5 0 4 15           # down:    act    -> x       via w_down (+ down bias, slot 15)
++bind 0 3 0 0   # input norm: x in place via w_attn_norm
++bind 1 2 0 1 1 8   # qkv: x -> qkv via w_qkv (+ q|k|v bias)
++bind 5 2 2 3 2 12   # o: attn_out -> proj via w_o (+ o bias)
++bind 6 3 3 5   # post norm: proj in place via w_post_norm
++bind 7 2 3 4 3 13   # gate_up: proj -> gate_up via w_gate_up (+ gate|up bias)
++bind 9 2 5 0 4 15   # down: act -> x via w_down (+ down bias)
 +param 0 width
- bind 1 2 0 1 1 8            # qkv:     x      -> qkv     via w_qkv (+ q|k|v bias)
- bind 5 2 2 3 2 12           # o:       attn_out -> proj   via w_o (+ o bias, slot 12)
- bind 6 3 3 5                # post norm: proj in place via w_post_norm
++param 2 head_dim,qkv_w,q_heads,kv_heads
++param 3 head_dim,qkv_w,kv_w,q_heads
++param 4 head_dim,qkv_w,kv_w,q_heads,kv_heads
 +param 6 width
- bind 7 2 3 4 3 13           # gate_up: proj   -> gate_up via w_gate_up (+ gate|up bias, slot 13)
- bind 9 2 5 0 4 15           # down:    act    -> x       via w_down (+ down bias, slot 15)
  edge 0 1
-@@ -60,6 +65,7 @@ exit 11
+ edge 1 2
+ edge 2 3
+@@ -50,16 +34,14 @@ edge 6 7
+ edge 7 8
+ edge 8 9
+ topo 0 1 2 3 4 5 6 7 8 9
+-
+-# ── template 1: the epilogue, repeated ONCE ──
+-# The bare `template` keyword is what closes template 0 and opens this one —
+-# see graph_prefill.graph for what goes wrong without it.
+ template
++
+ entry 10
+ exit 11
  node 10 0x0000000300000003 0 0 1 0
  node 11 0x0000000200000003 0 0 0 1
- bind 10 3 3 9               # final norm (epilogue): x seeded into proj, normed in place
+-bind 10 3 3 9               # final norm (epilogue): x seeded into proj, normed in place
+-bind 11 2 3 6 10            # lm_head (epilogue): normed -> logits via w_lm_head
++bind 10 3 3 9   # final norm: x seeded into proj, normed in place
++bind 11 2 3 6 10   # lm_head: normed -> logits via w_lm_head
 +param 10 width
- bind 11 2 3 6 10            # lm_head (epilogue): normed -> logits via w_lm_head
  edge 10 11
  topo 10 11
 diff --git a/deploy_policy/dense_llm/families/gqa/graphs/graph_prefill.graph b/deploy_policy/dense_llm/families/gqa/graphs/graph_prefill.graph
-index 4214ce6..7b4fbc2 100644
+index 4214ce6..90d0f78 100644
 --- a/deploy_policy/dense_llm/families/gqa/graphs/graph_prefill.graph
 +++ b/deploy_policy/dense_llm/families/gqa/graphs/graph_prefill.graph
-@@ -60,8 +60,11 @@ exit 9
+@@ -1,62 +1,8 @@
+ twist-graph v1
+-# dense_llm prefill — the Qwen2.5 chain as TWO templates:
+-#
+-#   template 0   the layer chain   nodes 0-9, repeated num_layers times
+-#   template 1   the epilogue      nodes 10-11, runs ONCE
+-#
+-# Why two: the walker's pass wrap repeats a template `count` times, so a
+-# single 12-node template would run the epilogue on EVERY pass and have it
+-# 层循环中的尾声空调用仍要支付同步与推进成本，因此将尾声独立成模板。
+-# 层模板的重复次数由模型及本站层窗口决定，尾声模板仅执行一次。
+-# 历史测量见 doc/2026-11-20-e5-template-split.md，本图不声明模型尺寸。
+-#
+-# The epilogue KEEPS node ids 10-11 across the split. Node id is the index
+-# into the deployment's flat binding table (DenseTensors::node_bindings) and
+-# into last_node — so ids that do not collide are what let the split be a
+-# topology edit with NO client-side renumbering. Template 0 therefore ends
+-# at 9: it declares no successor for node 9, because the template boundary
+-# IS the seam (krt_dag_advance: pass wrap within a template, then next
+-# template).
+-#
+-# op_id64 = family<<32 | ns<<16 | tag<<8 | dtype (ns=0 twist home, dtype=3
+-# bf16). Layer loop = walker pass wrap (num_layers from the loaded model,
+-# plugin/states.h);
+-# decode loop = the fiber state machine (DecideLoop). Graph = one call.
+-# Node roles:
+-#   0 fused_add_rmsnorm(3)    input-layernorm: x+residual -> normed
+-#   1 linear(2)               qkv projection: normed -> qkv [q|k|v]
+-#   2 rope(12)                 NEOX rotation of q/k, in place (no weight
+-#                             face: Qwen2 has no per-head q/k norm)
+-#   3 store_kvcache(5)        k/v rows -> flat cache slots [0, P)
+-#   4 attention_core(6)       causal softmax(QK)V over cache prefix
+-#   5 linear(2)               o projection: attn_out -> proj
+-#   6 fused_add_rmsnorm(3)    post-layernorm: proj+residual -> normed
+-#   7 linear(2)               gate_up projection: normed -> [gate|up]
+-#   8 silu_and_mul(7)         SwiGLU: [gate|up] -> act
+-#   9 linear(2)               down projection: act -> x (layer commit)
+-#  10 fused_add_rmsnorm(3)    EPILOGUE final norm: x+residual -> proj (normed)
+-#  11 linear(2)               EPILOGUE lm_head: normed -> logits [vocab]
+-#
+-# Nodes 10-11 consume weights whose slab count is 1 (final_norm / lm_head),
+-# i.e. they do NOT vary with the layer — the dispatch arm reads that off the
+-# binding's w_stride (0). With the split that fact no longer has to be
+-# turned into a pass test: the template runs once, so pass is 0 and the
+-# arm's `pass != last_pass` gate passes (the client derives last_pass from
+-# the LAST template, not from the layer count). Node 10 is in-place and
+-# would add the same MLP delta into the residual stream num_layers times if it ran
+-# per pass — the reason the split keeps the epilogue out of the loop rather
+-# than relying on a guard.
+-#
+-# Node 10's carrier is proj, NOT x: at the layer stack's end the residual
+-# stream is still missing the last layer's delta, and that delta lives in
+-# x (the pass-boundary commit is node 9's output). The arm seeds the
+-# carrier from x first (dense_seed_epilogue) — see ops/dense_ops.cuh.
+ name dense.prefill
+ 
+-# ── template 0: the layer chain, repeated num_layers times ──
+ entry 0
+ exit 9
+-# {node_id, op_id64, payload_size, edge_start, edge_count, preds}
  node 0 0x0000000300000003 0 0 1 0
  node 1 0x0000000200000003 0 1 1 1
  node 2 0x0000000c00000003 0 2 1 1
-+param 2 head_dim,qkv_w,q_heads,kv_heads
- node 3 0x0000000500000003 0 3 1 1
-+param 3 head_dim,qkv_w,kv_w,q_heads
- node 4 0x0000000600000003 0 4 1 1
-+param 4 head_dim,qkv_w,kv_w,q_heads,kv_heads
- node 5 0x0000000200000003 0 5 1 1
- node 6 0x0000000300000003 0 6 1 1
+@@ -67,28 +13,17 @@ node 6 0x0000000300000003 0 6 1 1
  node 7 0x0000000200000003 0 7 1 1
-@@ -84,9 +87,11 @@ node 9 0x0000000200000003 0 0 0 1
- #            8=qkv_bias (the linear family's optional epilogue)
- #            9=final_norm 10=lm_head (count-1 slabs -> epilogue nodes)
- bind 0 3 0 0                # input norm: x    in place via w_attn_norm
+ node 8 0x0000000700000003 0 8 1 1
+ node 9 0x0000000200000003 0 0 0 1
+-# bind — the node binding record (graph-as-data, decoupling Phase 1):
+-# two record vocabularies; slots index the deployment's plane/weight
+-# vocabularies (ops/dense_tensors.cuh). The client resolves slots onto
+-# the tensor plane; the dispatch arms route by record, not node number
+-# (model topology lives HERE, in the graph asset).
+-#   linear(2):   bind <node> 2 <in_plane> <out_plane> <w_slot> [bias_slot]
+-#   仅声明槽引用；所有几何由加载的模型派生，不接受形状字段。
+-#   同一策略的调用图可用于不同模型尺寸，带 M/N 的旧格式一律拒绝。
+-#   rmsnorm(3):  bind <node> 3 <in_plane> <w_slot>  (in place; the stream
+-#                it reads is the round's INPUT plus the round's carrier —
+-#                what that input is for a decode round is the client's
+-#                call, not a word this file spells)
+-#   planes: 0=x 1=qkv 2=attn_out 3=proj 4=gate_up 5=act 6=logits
+-#   weights: 0=attn_norm 1=qkv 2=o 3=gate_up 4=down 5=post_norm 6=q_norm 7=k_norm
+-#            8=qkv_bias (the linear family's optional epilogue)
+-#            9=final_norm 10=lm_head (count-1 slabs -> epilogue nodes)
+-bind 0 3 0 0                # input norm: x    in place via w_attn_norm
+-bind 1 2 0 1 1 8            # qkv:     x      -> qkv     via w_qkv (+ q|k|v bias)
+-bind 5 2 2 3 2 12           # o:       attn_out -> proj   via w_o (+ o bias, slot 12)
+-bind 6 3 3 5                # post norm: proj in place via w_post_norm
+-bind 7 2 3 4 3 13           # gate_up: proj   -> gate_up via w_gate_up (+ gate|up bias, slot 13)
+-bind 9 2 5 0 4 15           # down:    act    -> x       via w_down (+ down bias, slot 15)
++bind 0 3 0 0   # input norm: x in place via w_attn_norm
++bind 1 2 0 1 1 8   # qkv: x -> qkv via w_qkv (+ q|k|v bias)
++bind 5 2 2 3 2 12   # o: attn_out -> proj via w_o (+ o bias)
++bind 6 3 3 5   # post norm: proj in place via w_post_norm
++bind 7 2 3 4 3 13   # gate_up: proj -> gate_up via w_gate_up (+ gate|up bias)
++bind 9 2 5 0 4 15   # down: act -> x via w_down (+ down bias)
 +param 0 width
- bind 1 2 0 1 1 8            # qkv:     x      -> qkv     via w_qkv (+ q|k|v bias)
- bind 5 2 2 3 2 12           # o:       attn_out -> proj   via w_o (+ o bias, slot 12)
- bind 6 3 3 5                # post norm: proj in place via w_post_norm
++param 2 head_dim,qkv_w,q_heads,kv_heads
++param 3 head_dim,qkv_w,kv_w,q_heads
++param 4 head_dim,qkv_w,kv_w,q_heads,kv_heads
 +param 6 width
- bind 7 2 3 4 3 13           # gate_up: proj   -> gate_up via w_gate_up (+ gate|up bias, slot 13)
- bind 9 2 5 0 4 15           # down:    act    -> x       via w_down (+ down bias, slot 15)
  edge 0 1
-@@ -114,6 +119,7 @@ exit 11
+ edge 1 2
+ edge 2 3
+@@ -99,21 +34,14 @@ edge 6 7
+ edge 7 8
+ edge 8 9
+ topo 0 1 2 3 4 5 6 7 8 9
+-
+-# ── template 1: the epilogue, repeated ONCE ──
+-# The bare `template` keyword is what closes template 0 and opens this one
+-# (graph_loader.cpp): without it every node below would land in template 0
+-# and the graph would load as one 12-node DAG that happens to be missing its
+-# 9 -> 10 edge — a load-success / run-stall, the worst shape of a topology
+-# bug. Its own entry/exit/topo/edges: a template is a self-contained DAG, so
+-# the cross-template edge (9 -> 10) is not spelled — the walker's template
+-# advance IS that edge.
+ template
++
+ entry 10
+ exit 11
  node 10 0x0000000300000003 0 0 1 0
  node 11 0x0000000200000003 0 0 0 1
- bind 10 3 3 9               # final norm (epilogue): x seeded into proj, normed in place
+-bind 10 3 3 9               # final norm (epilogue): x seeded into proj, normed in place
+-bind 11 2 3 6 10            # lm_head (epilogue): normed -> logits via w_lm_head
++bind 10 3 3 9   # final norm: x seeded into proj, normed in place
++bind 11 2 3 6 10   # lm_head: normed -> logits via w_lm_head
 +param 10 width
- bind 11 2 3 6 10            # lm_head (epilogue): normed -> logits via w_lm_head
+ edge 10 11
+ topo 10 11
+diff --git a/deploy_policy/dense_llm/families/head_dim_256/graphs/graph_decode.graph b/deploy_policy/dense_llm/families/head_dim_256/graphs/graph_decode.graph
+index d8feb54..66d6a77 100644
+--- a/deploy_policy/dense_llm/families/head_dim_256/graphs/graph_decode.graph
++++ b/deploy_policy/dense_llm/families/head_dim_256/graphs/graph_decode.graph
+@@ -1,17 +1,8 @@
+ twist-graph v1
+-# dense_llm decode — the 'head_dim_256' attention policy's graph: the same
+-# chain and two-template split as graph_prefill.graph (see that file for the
+-# node roles and the slot vocabulary); the prefill/decode duality lives in the
+-# op bodies' caller geometry, not in the graph topology.
+-#
+-# head_dim_256_commands.cpp delegates node 4 (attention_core) to the public
+-# batch seats, which list head_dim 256 (S-3); no private opid is minted.
+ name dense.decode
+ 
+-# ── template 0: the layer chain, repeated num_layers times ──
+ entry 0
+ exit 9
+-# {node_id, op_id64, payload_size, edge_start, edge_count, preds}
+ node 0 0x0000000300000003 0 0 1 0
+ node 1 0x0000000200000003 0 1 1 1
+ node 2 0x0000000c00000003 0 2 1 1
+@@ -22,12 +13,17 @@ node 6 0x0000000300000003 0 6 1 1
+ node 7 0x0000000200000003 0 7 1 1
+ node 8 0x0000000700000003 0 8 1 1
+ node 9 0x0000000200000003 0 0 0 1
+-bind 0 3 0 0                # input norm: x    in place via w_attn_norm
+-bind 1 2 0 1 1 8            # qkv:     x      -> qkv     via w_qkv (+ q|k|v bias)
+-bind 5 2 2 3 2 12           # o:       attn_out -> proj   via w_o (+ o bias, slot 12)
+-bind 6 3 3 5                # post norm: proj in place via w_post_norm
+-bind 7 2 3 4 3 13           # gate_up: proj   -> gate_up via w_gate_up (+ gate|up bias, slot 13)
+-bind 9 2 5 0 4 15           # down:    act    -> x       via w_down (+ down bias, slot 15)
++bind 0 3 0 0   # input norm: x in place via w_attn_norm
++bind 1 2 0 1 1 8   # qkv: x -> qkv via w_qkv (+ q|k|v bias)
++bind 5 2 2 3 2 12   # o: attn_out -> proj via w_o (+ o bias)
++bind 6 3 3 5   # post norm: proj in place via w_post_norm
++bind 7 2 3 4 3 13   # gate_up: proj -> gate_up via w_gate_up (+ gate|up bias)
++bind 9 2 5 0 4 15   # down: act -> x via w_down (+ down bias)
++param 0 width
++param 2 head_dim,qkv_w,q_heads,kv_heads
++param 3 head_dim,qkv_w,kv_w,q_heads
++param 4 head_dim,qkv_w,kv_w,q_heads,kv_heads
++param 6 width
+ edge 0 1
+ edge 1 2
+ edge 2 3
+@@ -38,14 +34,14 @@ edge 6 7
+ edge 7 8
+ edge 8 9
+ topo 0 1 2 3 4 5 6 7 8 9
+-
+-# ── template 1: the epilogue, repeated ONCE ──
+ template
++
+ entry 10
+ exit 11
+ node 10 0x0000000300000003 0 0 1 0
+ node 11 0x0000000200000003 0 0 0 1
+-bind 10 3 3 9               # final norm (epilogue): x seeded into proj, normed in place
+-bind 11 2 3 6 10            # lm_head (epilogue): normed -> logits via w_lm_head
++bind 10 3 3 9   # final norm: x seeded into proj, normed in place
++bind 11 2 3 6 10   # lm_head: normed -> logits via w_lm_head
++param 10 width
+ edge 10 11
+ topo 10 11
+diff --git a/deploy_policy/dense_llm/families/head_dim_256/graphs/graph_prefill.graph b/deploy_policy/dense_llm/families/head_dim_256/graphs/graph_prefill.graph
+index 9182513..90d0f78 100644
+--- a/deploy_policy/dense_llm/families/head_dim_256/graphs/graph_prefill.graph
++++ b/deploy_policy/dense_llm/families/head_dim_256/graphs/graph_prefill.graph
+@@ -1,20 +1,8 @@
+ twist-graph v1
+-# dense_llm prefill — the 'head_dim_256' attention policy's graph: the same
+-# six-family chain and two-template split as
+-# families/gqa/graphs/graph_prefill.graph (nodes 0-9 layer chain repeated
+-# num_layers times, nodes 10-11 epilogue once; binds are slot references only
+-# — no shape fields).
+-#
+-# head_dim_256 is the per-head width 256 geometry. Node 4 stays on the public
+-# attention_core family (0x0000000600000003): the SDK attention batch seats
+-# list head_dim 256 (S-3), so head_dim_256_commands.cpp delegates node 4 to
+-# them without a private opid.
+ name dense.prefill
+ 
+-# ── template 0: the layer chain, repeated num_layers times ──
+ entry 0
+ exit 9
+-# {node_id, op_id64, payload_size, edge_start, edge_count, preds}
+ node 0 0x0000000300000003 0 0 1 0
+ node 1 0x0000000200000003 0 1 1 1
+ node 2 0x0000000c00000003 0 2 1 1
+@@ -25,19 +13,17 @@ node 6 0x0000000300000003 0 6 1 1
+ node 7 0x0000000200000003 0 7 1 1
+ node 8 0x0000000700000003 0 8 1 1
+ node 9 0x0000000200000003 0 0 0 1
+-# bind — the node binding record (graph-as-data, decoupling Phase 1):
+-#   linear(2):   bind <node> 2 <in_plane> <out_plane> <w_slot> [bias_slot]
+-#   rmsnorm(3):  bind <node> 3 <in_plane> <w_slot>
+-#   planes: 0=x 1=qkv 2=attn_out 3=proj 4=gate_up 5=act 6=logits
+-#   weights: 0=attn_norm 1=qkv 2=o 3=gate_up 4=down 5=post_norm
+-#            6=q_norm 7=k_norm 8=qkv_bias 9=final_norm 10=lm_head
+-#            12=o_bias 13=gate_up_bias 15=down_bias (optional epilogue slots)
+-bind 0 3 0 0                # input norm: x    in place via w_attn_norm
+-bind 1 2 0 1 1 8            # qkv:     x      -> qkv     via w_qkv (+ q|k|v bias)
+-bind 5 2 2 3 2 12           # o:       attn_out -> proj   via w_o (+ o bias, slot 12)
+-bind 6 3 3 5                # post norm: proj in place via w_post_norm
+-bind 7 2 3 4 3 13           # gate_up: proj   -> gate_up via w_gate_up (+ gate|up bias, slot 13)
+-bind 9 2 5 0 4 15           # down:    act    -> x       via w_down (+ down bias, slot 15)
++bind 0 3 0 0   # input norm: x in place via w_attn_norm
++bind 1 2 0 1 1 8   # qkv: x -> qkv via w_qkv (+ q|k|v bias)
++bind 5 2 2 3 2 12   # o: attn_out -> proj via w_o (+ o bias)
++bind 6 3 3 5   # post norm: proj in place via w_post_norm
++bind 7 2 3 4 3 13   # gate_up: proj -> gate_up via w_gate_up (+ gate|up bias)
++bind 9 2 5 0 4 15   # down: act -> x via w_down (+ down bias)
++param 0 width
++param 2 head_dim,qkv_w,q_heads,kv_heads
++param 3 head_dim,qkv_w,kv_w,q_heads
++param 4 head_dim,qkv_w,kv_w,q_heads,kv_heads
++param 6 width
+ edge 0 1
+ edge 1 2
+ edge 2 3
+@@ -48,14 +34,14 @@ edge 6 7
+ edge 7 8
+ edge 8 9
+ topo 0 1 2 3 4 5 6 7 8 9
+-
+-# ── template 1: the epilogue, repeated ONCE ──
+ template
++
+ entry 10
+ exit 11
+ node 10 0x0000000300000003 0 0 1 0
+ node 11 0x0000000200000003 0 0 0 1
+-bind 10 3 3 9               # final norm (epilogue): x seeded into proj, normed in place
+-bind 11 2 3 6 10            # lm_head (epilogue): normed -> logits via w_lm_head
++bind 10 3 3 9   # final norm: x seeded into proj, normed in place
++bind 11 2 3 6 10   # lm_head: normed -> logits via w_lm_head
++param 10 width
  edge 10 11
  topo 10 11
 diff --git a/deploy_policy/dense_llm/families/head_dim_256/head_dim_256_policy.h b/deploy_policy/dense_llm/families/head_dim_256/head_dim_256_policy.h
-index f529edd..577dc32 100644
+index 9c75d9e..2e5d814 100644
 --- a/deploy_policy/dense_llm/families/head_dim_256/head_dim_256_policy.h
 +++ b/deploy_policy/dense_llm/families/head_dim_256/head_dim_256_policy.h
 @@ -29,6 +29,9 @@ inline constexpr AttentionPolicy kPolicy = {
@@ -421,8 +918,8 @@ index f529edd..577dc32 100644
 +    // geometry (head_dim 256 seats), so its graphs stay silent — and the
 +    // coverage rule must not demand names a one-checkpoint family cannot use.
      kAttentionPolicyFlagNone,
- };
- 
+     // This row owns a kernel seat, not a shape: it is selectable only for a
+     // checkpoint whose config.json already derives head_dim 256. Anything else
 diff --git a/deploy_policy/dense_llm/families/param_coverage.h b/deploy_policy/dense_llm/families/param_coverage.h
 new file mode 100644
 index 0000000..0e93521
@@ -511,71 +1008,207 @@ index 0000000..0e93521
 +
 +} // namespace twist::dense::families::params
 diff --git a/deploy_policy/dense_llm/families/qk_norm/graphs/graph_decode.graph b/deploy_policy/dense_llm/families/qk_norm/graphs/graph_decode.graph
-index 4f50cbf..1f92d11 100644
+index 4f50cbf..579719a 100644
 --- a/deploy_policy/dense_llm/families/qk_norm/graphs/graph_decode.graph
 +++ b/deploy_policy/dense_llm/families/qk_norm/graphs/graph_decode.graph
-@@ -25,7 +25,9 @@ node 0 0x0000000300000003 0 0 1 0
+@@ -1,26 +1,9 @@
+ twist-graph v1
+-# dense_llm decode (qk_norm attention policy) — same chain and same
+-# two-template split as prefill (see families/qk_norm/graphs/graph_prefill.graph
+-# for the
+-# reasoning, the node roles and the private qk_norm+rope node 2); the
+-# prefill/decode duality lives in the op bodies' caller geometry (KV
+-# provenance: one token per request over its cache slice at position
+-# prompt_len + decode_steps — see ops/dense_ops.cuh), not in the graph
+-# topology. Decode loop = the fiber state machine (DecideLoop); the layer
+-# loop (template 0, num_layers from the loaded model) is the walker's pass wrap.
+-#
+-#   template 0   the layer chain   nodes 0-9, repeated num_layers times
+-#   template 1   the epilogue      nodes 10-11, runs ONCE
+-#
+-# Epilogue node ids stay 10-11 — they index the flat binding table and
+-# last_node.
+ name dense.decode
+ module 2 qk_norm
+ 
+-# ── template 0: the layer chain, repeated num_layers times ──
+ entry 0
+ exit 9
+-# {node_id, op_id64, payload_size, edge_start, edge_count, preds}
+ node 0 0x0000000300000003 0 0 1 0
  node 1 0x0000000200000003 0 1 1 1
  node 2 0x0200010000000003 0 2 1 1
- node 3 0x0000000500000003 0 3 1 1
-+param 3 head_dim,qkv_w,kv_w,q_heads
- node 4 0x0000000600000003 0 4 1 1
-+param 4 head_dim,qkv_w,kv_w,q_heads,kv_heads
- node 5 0x0000000200000003 0 5 1 1
- node 6 0x0000000300000003 0 6 1 1
+@@ -31,18 +14,16 @@ node 6 0x0000000300000003 0 6 1 1
  node 7 0x0000000200000003 0 7 1 1
-@@ -38,9 +40,11 @@ node 9 0x0000000200000003 0 0 0 1
- # dispatch switches on, not the opid64s above); see graph_prefill.graph
- # for the formats and slot vocabulary.
- bind 0 3 0 0                # input norm: x    in place via w_attn_norm
+ node 8 0x0000000700000003 0 8 1 1
+ node 9 0x0000000200000003 0 0 0 1
+-# bind — the node binding record (graph-as-data, decoupling Phase 1);
+-# identical records to prefill (same chain, same planes/weights — the
+-# graphs are data: this file states it, no dispatch code assumes it).
+-# Two vocabularies (linear 2, rmsnorm 3 — the family numbers the
+-# dispatch switches on, not the opid64s above); see graph_prefill.graph
+-# for the formats and slot vocabulary.
+-bind 0 3 0 0                # input norm: x    in place via w_attn_norm
+-bind 1 2 0 1 1              # qkv:     x      -> qkv     via w_qkv (no bias)
+-bind 5 2 2 3 2 12           # o:       attn_out -> proj   via w_o (+ o bias, slot 12)
+-bind 6 3 3 5                # post norm: proj in place via w_post_norm
+-bind 7 2 3 4 3 13           # gate_up: proj   -> gate_up via w_gate_up (+ gate|up bias, slot 13)
+-bind 9 2 5 0 4 15           # down:    act    -> x       via w_down (+ down bias, slot 15)
++bind 0 3 0 0   # input norm: x in place via w_attn_norm
++bind 1 2 0 1 1   # qkv: x -> qkv via w_qkv (no bias)
++bind 5 2 2 3 2 12   # o: attn_out -> proj via w_o (+ o bias)
++bind 6 3 3 5   # post norm: proj in place via w_post_norm
++bind 7 2 3 4 3 13   # gate_up: proj -> gate_up via w_gate_up (+ gate|up bias)
++bind 9 2 5 0 4 15   # down: act -> x via w_down (+ down bias)
 +param 0 width
- bind 1 2 0 1 1              # qkv:     x      -> qkv     via w_qkv (no bias)
- bind 5 2 2 3 2 12           # o:       attn_out -> proj   via w_o (+ o bias, slot 12)
- bind 6 3 3 5                # post norm: proj in place via w_post_norm
++param 3 head_dim,qkv_w,kv_w,q_heads
++param 4 head_dim,qkv_w,kv_w,q_heads,kv_heads
 +param 6 width
- bind 7 2 3 4 3 13           # gate_up: proj   -> gate_up via w_gate_up (+ gate|up bias, slot 13)
- bind 9 2 5 0 4 15           # down:    act    -> x       via w_down (+ down bias, slot 15)
  edge 0 1
-@@ -63,6 +67,7 @@ exit 11
+ edge 1 2
+ edge 2 3
+@@ -53,16 +34,14 @@ edge 6 7
+ edge 7 8
+ edge 8 9
+ topo 0 1 2 3 4 5 6 7 8 9
+-
+-# ── template 1: the epilogue, repeated ONCE ──
+-# The bare `template` keyword is what closes template 0 and opens this one —
+-# see graph_prefill.graph for what goes wrong without it.
+ template
++
+ entry 10
+ exit 11
  node 10 0x0000000300000003 0 0 1 0
  node 11 0x0000000200000003 0 0 0 1
- bind 10 3 3 9               # final norm (epilogue): x seeded into proj, normed in place
+-bind 10 3 3 9               # final norm (epilogue): x seeded into proj, normed in place
+-bind 11 2 3 6 10            # lm_head (epilogue): normed -> logits via w_lm_head
++bind 10 3 3 9   # final norm: x seeded into proj, normed in place
++bind 11 2 3 6 10   # lm_head: normed -> logits via w_lm_head
 +param 10 width
- bind 11 2 3 6 10            # lm_head (epilogue): normed -> logits via w_lm_head
  edge 10 11
  topo 10 11
 diff --git a/deploy_policy/dense_llm/families/qk_norm/graphs/graph_prefill.graph b/deploy_policy/dense_llm/families/qk_norm/graphs/graph_prefill.graph
-index d76a6fb..38b18da 100644
+index d76a6fb..11227ba 100644
 --- a/deploy_policy/dense_llm/families/qk_norm/graphs/graph_prefill.graph
 +++ b/deploy_policy/dense_llm/families/qk_norm/graphs/graph_prefill.graph
-@@ -53,7 +53,9 @@ node 0 0x0000000300000003 0 0 1 0
+@@ -1,54 +1,9 @@
+ twist-graph v1
+-# dense_llm prefill (qk_norm attention policy) — the Qwen3 chain as TWO
+-# templates:
+-#
+-#   template 0   the layer chain   nodes 0-9, repeated num_layers times
+-#   template 1   the epilogue      nodes 10-11, runs ONCE
+-#
+-# Same two-template split as families/gqa/graphs/graph_prefill.graph (see
+-# that file
+-# for the reasoning and the node roles). The difference is node 2: the public
+-# weight-free rope (0x0000000c00000003) is replaced by the private fused
+-# per-head q/k norm + rope opid (0x0200010000000003, dep=2 slot=0x100 bf16).
+-# The private family is interpreted by families/qk_norm/qk_norm_commands.cpp; the
+-# module declaration below names dense_llm's private domain so the loader
+-# accepts the private opid. Node 1 also drops the q|k|v bias word: Qwen3's
+-# attention_bias is false (bind 1 has no bias record).
+-#
+-# The epilogue KEEPS node ids 10-11 across the split. Node id is the index
+-# into the deployment's flat binding table (DenseTensors::node_bindings) and
+-# into last_node.
+-#
+-# op_id64 = family<<32 | ns<<16 | tag<<8 | dtype (ns=0 twist home, dtype=3
+-# bf16). Layer loop = walker pass wrap (num_layers from the loaded model,
+-# plugin/states.h);
+-# decode loop = the fiber state machine (DecideLoop). Graph = one call.
+-# Node roles:
+-#   0 fused_add_rmsnorm(3)    input-layernorm: x+residual -> normed
+-#   1 linear(2)               qkv projection: normed -> qkv [q|k|v]
+-#   2 qk_norm+rope(private)    per-head RMSNorm(q/k) + NEOX rotation in place
+-#   3 store_kvcache(5)        k/v rows -> flat cache slots [0, P)
+-#   4 attention_core(6)       causal softmax(QK)V over cache prefix
+-#   5 linear(2)               o projection: attn_out -> proj
+-#   6 fused_add_rmsnorm(3)    post-layernorm: proj+residual -> normed
+-#   7 linear(2)               gate_up projection: normed -> [gate|up]
+-#   8 silu_and_mul(7)         SwiGLU: [gate|up] -> act
+-#   9 linear(2)               down projection: act -> x (layer commit)
+-#  10 fused_add_rmsnorm(3)    EPILOGUE final norm: x+residual -> proj (normed)
+-#  11 linear(2)               EPILOGUE lm_head: normed -> logits [vocab]
+-#
+-# Nodes 10-11 consume weights whose slab count is 1 (final_norm / lm_head),
+-# i.e. they do NOT vary with the layer. Node 10 is in-place and would add the
+-# same MLP delta into the residual stream num_layers times if it ran per pass — the
+-# reason the split keeps the epilogue out of the loop rather than relying on
+-# a guard.
+ name dense.prefill
+ module 2 qk_norm
+ 
+-# ── template 0: the layer chain, repeated num_layers times ──
+ entry 0
+ exit 9
+-# {node_id, op_id64, payload_size, edge_start, edge_count, preds}
+ node 0 0x0000000300000003 0 0 1 0
  node 1 0x0000000200000003 0 1 1 1
  node 2 0x0200010000000003 0 2 1 1
- node 3 0x0000000500000003 0 3 1 1
-+param 3 head_dim,qkv_w,kv_w,q_heads
- node 4 0x0000000600000003 0 4 1 1
-+param 4 head_dim,qkv_w,kv_w,q_heads,kv_heads
- node 5 0x0000000200000003 0 5 1 1
- node 6 0x0000000300000003 0 6 1 1
+@@ -59,27 +14,16 @@ node 6 0x0000000300000003 0 6 1 1
  node 7 0x0000000200000003 0 7 1 1
-@@ -75,9 +77,11 @@ node 9 0x0000000200000003 0 0 0 1
- #   weights: 0=attn_norm 1=qkv 2=o 3=gate_up 4=down 5=post_norm 6=q_norm 7=k_norm
- #            9=final_norm 10=lm_head (count-1 slabs -> epilogue nodes)
- bind 0 3 0 0                # input norm: x    in place via w_attn_norm
+ node 8 0x0000000700000003 0 8 1 1
+ node 9 0x0000000200000003 0 0 0 1
+-# bind — the node binding record (graph-as-data, decoupling Phase 1):
+-# two record vocabularies; slots index the deployment's plane/weight
+-# vocabularies (ops/dense_tensors.cuh). The client resolves slots onto
+-# the tensor plane; the dispatch arms route by record, not node number
+-# (model topology lives HERE, in the graph asset).
+-#   linear(2):   bind <node> 2 <in_plane> <out_plane> <w_slot> [bias_slot]
+-#   仅声明槽引用；所有几何由加载的模型派生，不接受形状字段。
+-#   同一策略的调用图可用于不同模型尺寸，带 M/N 的旧格式一律拒绝。
+-#   rmsnorm(3):  bind <node> 3 <in_plane> <w_slot>  (in place; the stream
+-#                it reads is the round's INPUT plus the round's carrier —
+-#                what that input is for a decode round is the client's
+-#                call, not a word this file spells)
+-#   planes: 0=x 1=qkv 2=attn_out 3=proj 4=gate_up 5=act 6=logits
+-#   weights: 0=attn_norm 1=qkv 2=o 3=gate_up 4=down 5=post_norm 6=q_norm 7=k_norm
+-#            9=final_norm 10=lm_head (count-1 slabs -> epilogue nodes)
+-bind 0 3 0 0                # input norm: x    in place via w_attn_norm
+-bind 1 2 0 1 1              # qkv:     x      -> qkv     via w_qkv (no bias)
+-bind 5 2 2 3 2 12           # o:       attn_out -> proj   via w_o (+ o bias, slot 12)
+-bind 6 3 3 5                # post norm: proj in place via w_post_norm
+-bind 7 2 3 4 3 13           # gate_up: proj   -> gate_up via w_gate_up (+ gate|up bias, slot 13)
+-bind 9 2 5 0 4 15           # down:    act    -> x       via w_down (+ down bias, slot 15)
++bind 0 3 0 0   # input norm: x in place via w_attn_norm
++bind 1 2 0 1 1   # qkv: x -> qkv via w_qkv (no bias)
++bind 5 2 2 3 2 12   # o: attn_out -> proj via w_o (+ o bias)
++bind 6 3 3 5   # post norm: proj in place via w_post_norm
++bind 7 2 3 4 3 13   # gate_up: proj -> gate_up via w_gate_up (+ gate|up bias)
++bind 9 2 5 0 4 15   # down: act -> x via w_down (+ down bias)
 +param 0 width
- bind 1 2 0 1 1              # qkv:     x      -> qkv     via w_qkv (no bias)
- bind 5 2 2 3 2 12           # o:       attn_out -> proj   via w_o (+ o bias, slot 12)
- bind 6 3 3 5                # post norm: proj in place via w_post_norm
++param 3 head_dim,qkv_w,kv_w,q_heads
++param 4 head_dim,qkv_w,kv_w,q_heads,kv_heads
 +param 6 width
- bind 7 2 3 4 3 13           # gate_up: proj   -> gate_up via w_gate_up (+ gate|up bias, slot 13)
- bind 9 2 5 0 4 15           # down:    act    -> x       via w_down (+ down bias, slot 15)
  edge 0 1
-@@ -105,6 +109,7 @@ exit 11
+ edge 1 2
+ edge 2 3
+@@ -90,21 +34,14 @@ edge 6 7
+ edge 7 8
+ edge 8 9
+ topo 0 1 2 3 4 5 6 7 8 9
+-
+-# ── template 1: the epilogue, repeated ONCE ──
+-# The bare `template` keyword is what closes template 0 and opens this one
+-# (graph_loader.cpp): without it every node below would land in template 0
+-# and the graph would load as one 12-node DAG that happens to be missing its
+-# 9 -> 10 edge — a load-success / run-stall, the worst shape of a topology
+-# bug. Its own entry/exit/topo/edges: a template is a self-contained DAG, so
+-# the cross-template edge (9 -> 10) is not spelled — the walker's template
+-# advance IS that edge.
+ template
++
+ entry 10
+ exit 11
  node 10 0x0000000300000003 0 0 1 0
  node 11 0x0000000200000003 0 0 0 1
- bind 10 3 3 9               # final norm (epilogue): x seeded into proj, normed in place
+-bind 10 3 3 9               # final norm (epilogue): x seeded into proj, normed in place
+-bind 11 2 3 6 10            # lm_head (epilogue): normed -> logits via w_lm_head
++bind 10 3 3 9   # final norm: x seeded into proj, normed in place
++bind 11 2 3 6 10   # lm_head: normed -> logits via w_lm_head
 +param 10 width
- bind 11 2 3 6 10            # lm_head (epilogue): normed -> logits via w_lm_head
  edge 10 11
  topo 10 11
 diff --git a/deploy_policy/dense_llm/families/qk_norm/qk_norm_policy.h b/deploy_policy/dense_llm/families/qk_norm/qk_norm_policy.h
@@ -595,71 +1228,147 @@ index a34468a..16cb350 100644
  
  // The A-side command handler (plugin-side TU:
 diff --git a/deploy_policy/dense_llm/families/query_pre_attn_scalar/graphs/graph_decode.graph b/deploy_policy/dense_llm/families/query_pre_attn_scalar/graphs/graph_decode.graph
-index aa297d3..b320e57 100644
+index aa297d3..174fc81 100644
 --- a/deploy_policy/dense_llm/families/query_pre_attn_scalar/graphs/graph_decode.graph
 +++ b/deploy_policy/dense_llm/families/query_pre_attn_scalar/graphs/graph_decode.graph
-@@ -18,7 +18,9 @@ exit 9
+@@ -1,20 +1,9 @@
+ twist-graph v1
+-# dense_llm decode — the 'query_pre_attn_scalar' attention policy's graph: the
+-# same chain and two-template split as graph_prefill.graph (see that file for
+-# the node roles and the slot vocabulary); the prefill/decode duality lives in
+-# the op bodies' caller geometry, not in the graph topology.
+-#
+-# query_pre_attn_scalar_commands.cpp interprets node 4 as the private
+-# query_pre_attn_scalar attention opid (0x0200040000000003) and
+-# query_pre_attn_scalar_attention.cu executes it; the module declaration names
+-# dense_llm's private domain so the loader accepts it.
+ name dense.decode
+ module 2 query_pre_attn_scalar
+ 
+-# ── template 0: the layer chain, repeated num_layers times ──
+ entry 0
+ exit 9
+-# {node_id, op_id64, payload_size, edge_start, edge_count, preds}
  node 0 0x0000000300000003 0 0 1 0
  node 1 0x0000000200000003 0 1 1 1
  node 2 0x0000000c00000003 0 2 1 1
-+param 2 head_dim,qkv_w,q_heads,kv_heads
- node 3 0x0000000500000003 0 3 1 1
-+param 3 head_dim,qkv_w,kv_w,q_heads
- node 4 0x0200040000000003 0 4 1 1
- node 5 0x0000000200000003 0 5 1 1
- node 6 0x0000000300000003 0 6 1 1
-@@ -26,9 +28,11 @@ node 7 0x0000000200000003 0 7 1 1
+@@ -25,12 +14,16 @@ node 6 0x0000000300000003 0 6 1 1
+ node 7 0x0000000200000003 0 7 1 1
  node 8 0x0000000700000003 0 8 1 1
  node 9 0x0000000200000003 0 0 0 1
- bind 0 3 0 0                # input norm: x    in place via w_attn_norm
+-bind 0 3 0 0                # input norm: x    in place via w_attn_norm
+-bind 1 2 0 1 1 8            # qkv:     x      -> qkv     via w_qkv (+ q|k|v bias)
+-bind 5 2 2 3 2 12           # o:       attn_out -> proj   via w_o (+ o bias, slot 12)
+-bind 6 3 3 5                # post norm: proj in place via w_post_norm
+-bind 7 2 3 4 3 13           # gate_up: proj   -> gate_up via w_gate_up (+ gate|up bias, slot 13)
+-bind 9 2 5 0 4 15           # down:    act    -> x       via w_down (+ down bias, slot 15)
++bind 0 3 0 0   # input norm: x in place via w_attn_norm
++bind 1 2 0 1 1 8   # qkv: x -> qkv via w_qkv (+ q|k|v bias)
++bind 5 2 2 3 2 12   # o: attn_out -> proj via w_o (+ o bias)
++bind 6 3 3 5   # post norm: proj in place via w_post_norm
++bind 7 2 3 4 3 13   # gate_up: proj -> gate_up via w_gate_up (+ gate|up bias)
++bind 9 2 5 0 4 15   # down: act -> x via w_down (+ down bias)
 +param 0 width
- bind 1 2 0 1 1 8            # qkv:     x      -> qkv     via w_qkv (+ q|k|v bias)
- bind 5 2 2 3 2 12           # o:       attn_out -> proj   via w_o (+ o bias, slot 12)
- bind 6 3 3 5                # post norm: proj in place via w_post_norm
++param 2 head_dim,qkv_w,q_heads,kv_heads
++param 3 head_dim,qkv_w,kv_w,q_heads
 +param 6 width
- bind 7 2 3 4 3 13           # gate_up: proj   -> gate_up via w_gate_up (+ gate|up bias, slot 13)
- bind 9 2 5 0 4 15           # down:    act    -> x       via w_down (+ down bias, slot 15)
  edge 0 1
-@@ -49,6 +53,7 @@ exit 11
+ edge 1 2
+ edge 2 3
+@@ -41,14 +34,14 @@ edge 6 7
+ edge 7 8
+ edge 8 9
+ topo 0 1 2 3 4 5 6 7 8 9
+-
+-# ── template 1: the epilogue, repeated ONCE ──
+ template
++
+ entry 10
+ exit 11
  node 10 0x0000000300000003 0 0 1 0
  node 11 0x0000000200000003 0 0 0 1
- bind 10 3 3 9               # final norm (epilogue): x seeded into proj, normed in place
+-bind 10 3 3 9               # final norm (epilogue): x seeded into proj, normed in place
+-bind 11 2 3 6 10            # lm_head (epilogue): normed -> logits via w_lm_head
++bind 10 3 3 9   # final norm: x seeded into proj, normed in place
++bind 11 2 3 6 10   # lm_head: normed -> logits via w_lm_head
 +param 10 width
- bind 11 2 3 6 10            # lm_head (epilogue): normed -> logits via w_lm_head
  edge 10 11
  topo 10 11
 diff --git a/deploy_policy/dense_llm/families/query_pre_attn_scalar/graphs/graph_prefill.graph b/deploy_policy/dense_llm/families/query_pre_attn_scalar/graphs/graph_prefill.graph
-index e7981d5..9526fa6 100644
+index e7981d5..7bf8d7c 100644
 --- a/deploy_policy/dense_llm/families/query_pre_attn_scalar/graphs/graph_prefill.graph
 +++ b/deploy_policy/dense_llm/families/query_pre_attn_scalar/graphs/graph_prefill.graph
-@@ -21,7 +21,9 @@ exit 9
+@@ -1,23 +1,9 @@
+ twist-graph v1
+-# dense_llm prefill — the 'query_pre_attn_scalar' attention policy's graph: the
+-# same chain and two-template split as
+-# families/gqa/graphs/graph_prefill.graph (nodes 0-9 layer chain repeated
+-# num_layers times, nodes 10-11 epilogue once; binds are slot references only
+-# — no shape fields).
+-#
+-# query_pre_attn_scalar is an explicit attention scale 1/sqrt(scalar). Node 4
+-# carries this policy's private attention opid
+-# (0x0200040000000003, dep=2 slot=0x400 bf16), interpreted by
+-# query_pre_attn_scalar_commands.cpp and executed by
+-# query_pre_attn_scalar_attention.cu; the module declaration below names
+-# dense_llm's private domain so the loader accepts the private opid.
+ name dense.prefill
+ module 2 query_pre_attn_scalar
+ 
+-# ── template 0: the layer chain, repeated num_layers times ──
+ entry 0
+ exit 9
+-# {node_id, op_id64, payload_size, edge_start, edge_count, preds}
  node 0 0x0000000300000003 0 0 1 0
  node 1 0x0000000200000003 0 1 1 1
  node 2 0x0000000c00000003 0 2 1 1
-+param 2 head_dim,qkv_w,q_heads,kv_heads
- node 3 0x0000000500000003 0 3 1 1
-+param 3 head_dim,qkv_w,kv_w,q_heads
- node 4 0x0200040000000003 0 4 1 1
- node 5 0x0000000200000003 0 5 1 1
- node 6 0x0000000300000003 0 6 1 1
-@@ -36,9 +38,11 @@ node 9 0x0000000200000003 0 0 0 1
- #            6=q_norm 7=k_norm 8=qkv_bias 9=final_norm 10=lm_head
- #            12=o_bias 13=gate_up_bias 15=down_bias (optional epilogue slots)
- bind 0 3 0 0                # input norm: x    in place via w_attn_norm
+@@ -28,19 +14,16 @@ node 6 0x0000000300000003 0 6 1 1
+ node 7 0x0000000200000003 0 7 1 1
+ node 8 0x0000000700000003 0 8 1 1
+ node 9 0x0000000200000003 0 0 0 1
+-# bind — the node binding record (graph-as-data, decoupling Phase 1):
+-#   linear(2):   bind <node> 2 <in_plane> <out_plane> <w_slot> [bias_slot]
+-#   rmsnorm(3):  bind <node> 3 <in_plane> <w_slot>
+-#   planes: 0=x 1=qkv 2=attn_out 3=proj 4=gate_up 5=act 6=logits
+-#   weights: 0=attn_norm 1=qkv 2=o 3=gate_up 4=down 5=post_norm
+-#            6=q_norm 7=k_norm 8=qkv_bias 9=final_norm 10=lm_head
+-#            12=o_bias 13=gate_up_bias 15=down_bias (optional epilogue slots)
+-bind 0 3 0 0                # input norm: x    in place via w_attn_norm
+-bind 1 2 0 1 1 8            # qkv:     x      -> qkv     via w_qkv (+ q|k|v bias)
+-bind 5 2 2 3 2 12           # o:       attn_out -> proj   via w_o (+ o bias, slot 12)
+-bind 6 3 3 5                # post norm: proj in place via w_post_norm
+-bind 7 2 3 4 3 13           # gate_up: proj   -> gate_up via w_gate_up (+ gate|up bias, slot 13)
+-bind 9 2 5 0 4 15           # down:    act    -> x       via w_down (+ down bias, slot 15)
++bind 0 3 0 0   # input norm: x in place via w_attn_norm
++bind 1 2 0 1 1 8   # qkv: x -> qkv via w_qkv (+ q|k|v bias)
++bind 5 2 2 3 2 12   # o: attn_out -> proj via w_o (+ o bias)
++bind 6 3 3 5   # post norm: proj in place via w_post_norm
++bind 7 2 3 4 3 13   # gate_up: proj -> gate_up via w_gate_up (+ gate|up bias)
++bind 9 2 5 0 4 15   # down: act -> x via w_down (+ down bias)
 +param 0 width
- bind 1 2 0 1 1 8            # qkv:     x      -> qkv     via w_qkv (+ q|k|v bias)
- bind 5 2 2 3 2 12           # o:       attn_out -> proj   via w_o (+ o bias, slot 12)
- bind 6 3 3 5                # post norm: proj in place via w_post_norm
++param 2 head_dim,qkv_w,q_heads,kv_heads
++param 3 head_dim,qkv_w,kv_w,q_heads
 +param 6 width
- bind 7 2 3 4 3 13           # gate_up: proj   -> gate_up via w_gate_up (+ gate|up bias, slot 13)
- bind 9 2 5 0 4 15           # down:    act    -> x       via w_down (+ down bias, slot 15)
  edge 0 1
-@@ -59,6 +63,7 @@ exit 11
+ edge 1 2
+ edge 2 3
+@@ -51,14 +34,14 @@ edge 6 7
+ edge 7 8
+ edge 8 9
+ topo 0 1 2 3 4 5 6 7 8 9
+-
+-# ── template 1: the epilogue, repeated ONCE ──
+ template
++
+ entry 10
+ exit 11
  node 10 0x0000000300000003 0 0 1 0
  node 11 0x0000000200000003 0 0 0 1
- bind 10 3 3 9               # final norm (epilogue): x seeded into proj, normed in place
+-bind 10 3 3 9               # final norm (epilogue): x seeded into proj, normed in place
+-bind 11 2 3 6 10            # lm_head (epilogue): normed -> logits via w_lm_head
++bind 10 3 3 9   # final norm: x seeded into proj, normed in place
++bind 11 2 3 6 10   # lm_head: normed -> logits via w_lm_head
 +param 10 width
- bind 11 2 3 6 10            # lm_head (epilogue): normed -> logits via w_lm_head
  edge 10 11
  topo 10 11
 diff --git a/deploy_policy/dense_llm/families/query_pre_attn_scalar/query_pre_attn_scalar_policy.h b/deploy_policy/dense_llm/families/query_pre_attn_scalar/query_pre_attn_scalar_policy.h
@@ -679,71 +1388,146 @@ index 4f670a5..cadfa4f 100644
  
  // The A-side command handler (plugin-side TU:
 diff --git a/deploy_policy/dense_llm/families/sliding_window/graphs/graph_decode.graph b/deploy_policy/dense_llm/families/sliding_window/graphs/graph_decode.graph
-index 02d194b..3e459e5 100644
+index 02d194b..7761905 100644
 --- a/deploy_policy/dense_llm/families/sliding_window/graphs/graph_decode.graph
 +++ b/deploy_policy/dense_llm/families/sliding_window/graphs/graph_decode.graph
-@@ -18,7 +18,9 @@ exit 9
+@@ -1,20 +1,9 @@
+ twist-graph v1
+-# dense_llm decode — the 'sliding_window' attention policy's graph: the same
+-# chain and two-template split as graph_prefill.graph (see that file for the
+-# node roles and the slot vocabulary); the prefill/decode duality lives in the
+-# op bodies' caller geometry, not in the graph topology.
+-#
+-# sliding_window_commands.cpp interprets node 4 as the private sliding-window
+-# attention opid (0x0200030000000003) and sliding_window_attention.cu executes
+-# it; the module declaration names dense_llm's private domain so the loader
+-# accepts it.
+ name dense.decode
+ module 2 sliding_window
+ 
+-# ── template 0: the layer chain, repeated num_layers times ──
+ entry 0
+ exit 9
+-# {node_id, op_id64, payload_size, edge_start, edge_count, preds}
  node 0 0x0000000300000003 0 0 1 0
  node 1 0x0000000200000003 0 1 1 1
  node 2 0x0000000c00000003 0 2 1 1
-+param 2 head_dim,qkv_w,q_heads,kv_heads
- node 3 0x0000000500000003 0 3 1 1
-+param 3 head_dim,qkv_w,kv_w,q_heads
- node 4 0x0200030000000003 0 4 1 1
- node 5 0x0000000200000003 0 5 1 1
- node 6 0x0000000300000003 0 6 1 1
-@@ -26,9 +28,11 @@ node 7 0x0000000200000003 0 7 1 1
+@@ -25,12 +14,16 @@ node 6 0x0000000300000003 0 6 1 1
+ node 7 0x0000000200000003 0 7 1 1
  node 8 0x0000000700000003 0 8 1 1
  node 9 0x0000000200000003 0 0 0 1
- bind 0 3 0 0                # input norm: x    in place via w_attn_norm
+-bind 0 3 0 0                # input norm: x    in place via w_attn_norm
+-bind 1 2 0 1 1 8            # qkv:     x      -> qkv     via w_qkv (+ q|k|v bias)
+-bind 5 2 2 3 2 12           # o:       attn_out -> proj   via w_o (+ o bias, slot 12)
+-bind 6 3 3 5                # post norm: proj in place via w_post_norm
+-bind 7 2 3 4 3 13           # gate_up: proj   -> gate_up via w_gate_up (+ gate|up bias, slot 13)
+-bind 9 2 5 0 4 15           # down:    act    -> x       via w_down (+ down bias, slot 15)
++bind 0 3 0 0   # input norm: x in place via w_attn_norm
++bind 1 2 0 1 1 8   # qkv: x -> qkv via w_qkv (+ q|k|v bias)
++bind 5 2 2 3 2 12   # o: attn_out -> proj via w_o (+ o bias)
++bind 6 3 3 5   # post norm: proj in place via w_post_norm
++bind 7 2 3 4 3 13   # gate_up: proj -> gate_up via w_gate_up (+ gate|up bias)
++bind 9 2 5 0 4 15   # down: act -> x via w_down (+ down bias)
 +param 0 width
- bind 1 2 0 1 1 8            # qkv:     x      -> qkv     via w_qkv (+ q|k|v bias)
- bind 5 2 2 3 2 12           # o:       attn_out -> proj   via w_o (+ o bias, slot 12)
- bind 6 3 3 5                # post norm: proj in place via w_post_norm
++param 2 head_dim,qkv_w,q_heads,kv_heads
++param 3 head_dim,qkv_w,kv_w,q_heads
 +param 6 width
- bind 7 2 3 4 3 13           # gate_up: proj   -> gate_up via w_gate_up (+ gate|up bias, slot 13)
- bind 9 2 5 0 4 15           # down:    act    -> x       via w_down (+ down bias, slot 15)
  edge 0 1
-@@ -49,6 +53,7 @@ exit 11
+ edge 1 2
+ edge 2 3
+@@ -41,14 +34,14 @@ edge 6 7
+ edge 7 8
+ edge 8 9
+ topo 0 1 2 3 4 5 6 7 8 9
+-
+-# ── template 1: the epilogue, repeated ONCE ──
+ template
++
+ entry 10
+ exit 11
  node 10 0x0000000300000003 0 0 1 0
  node 11 0x0000000200000003 0 0 0 1
- bind 10 3 3 9               # final norm (epilogue): x seeded into proj, normed in place
+-bind 10 3 3 9               # final norm (epilogue): x seeded into proj, normed in place
+-bind 11 2 3 6 10            # lm_head (epilogue): normed -> logits via w_lm_head
++bind 10 3 3 9   # final norm: x seeded into proj, normed in place
++bind 11 2 3 6 10   # lm_head: normed -> logits via w_lm_head
 +param 10 width
- bind 11 2 3 6 10            # lm_head (epilogue): normed -> logits via w_lm_head
  edge 10 11
  topo 10 11
 diff --git a/deploy_policy/dense_llm/families/sliding_window/graphs/graph_prefill.graph b/deploy_policy/dense_llm/families/sliding_window/graphs/graph_prefill.graph
-index 0042b0e..08b35d7 100644
+index 0042b0e..8788f17 100644
 --- a/deploy_policy/dense_llm/families/sliding_window/graphs/graph_prefill.graph
 +++ b/deploy_policy/dense_llm/families/sliding_window/graphs/graph_prefill.graph
-@@ -20,7 +20,9 @@ exit 9
+@@ -1,22 +1,9 @@
+ twist-graph v1
+-# dense_llm prefill — the 'sliding_window' attention policy's graph: the same
+-# chain and two-template split as
+-# families/gqa/graphs/graph_prefill.graph (nodes 0-9 layer chain repeated
+-# num_layers times, nodes 10-11 epilogue once; binds are slot references only
+-# — no shape fields).
+-#
+-# sliding_window is the masked-prefix attention feature. Node 4 carries this
+-# policy's private attention opid (0x0200030000000003, dep=2 slot=0x300 bf16),
+-# interpreted by sliding_window_commands.cpp and executed by
+-# sliding_window_attention.cu; the module declaration below names dense_llm's
+-# private domain so the loader accepts the private opid.
+ name dense.prefill
+ module 2 sliding_window
+ 
+-# ── template 0: the layer chain, repeated num_layers times ──
+ entry 0
+ exit 9
+-# {node_id, op_id64, payload_size, edge_start, edge_count, preds}
  node 0 0x0000000300000003 0 0 1 0
  node 1 0x0000000200000003 0 1 1 1
  node 2 0x0000000c00000003 0 2 1 1
-+param 2 head_dim,qkv_w,q_heads,kv_heads
- node 3 0x0000000500000003 0 3 1 1
-+param 3 head_dim,qkv_w,kv_w,q_heads
- node 4 0x0200030000000003 0 4 1 1
- node 5 0x0000000200000003 0 5 1 1
- node 6 0x0000000300000003 0 6 1 1
-@@ -35,9 +37,11 @@ node 9 0x0000000200000003 0 0 0 1
- #            6=q_norm 7=k_norm 8=qkv_bias 9=final_norm 10=lm_head
- #            12=o_bias 13=gate_up_bias 15=down_bias (optional epilogue slots)
- bind 0 3 0 0                # input norm: x    in place via w_attn_norm
+@@ -27,19 +14,16 @@ node 6 0x0000000300000003 0 6 1 1
+ node 7 0x0000000200000003 0 7 1 1
+ node 8 0x0000000700000003 0 8 1 1
+ node 9 0x0000000200000003 0 0 0 1
+-# bind — the node binding record (graph-as-data, decoupling Phase 1):
+-#   linear(2):   bind <node> 2 <in_plane> <out_plane> <w_slot> [bias_slot]
+-#   rmsnorm(3):  bind <node> 3 <in_plane> <w_slot>
+-#   planes: 0=x 1=qkv 2=attn_out 3=proj 4=gate_up 5=act 6=logits
+-#   weights: 0=attn_norm 1=qkv 2=o 3=gate_up 4=down 5=post_norm
+-#            6=q_norm 7=k_norm 8=qkv_bias 9=final_norm 10=lm_head
+-#            12=o_bias 13=gate_up_bias 15=down_bias (optional epilogue slots)
+-bind 0 3 0 0                # input norm: x    in place via w_attn_norm
+-bind 1 2 0 1 1 8            # qkv:     x      -> qkv     via w_qkv (+ q|k|v bias)
+-bind 5 2 2 3 2 12           # o:       attn_out -> proj   via w_o (+ o bias, slot 12)
+-bind 6 3 3 5                # post norm: proj in place via w_post_norm
+-bind 7 2 3 4 3 13           # gate_up: proj   -> gate_up via w_gate_up (+ gate|up bias, slot 13)
+-bind 9 2 5 0 4 15           # down:    act    -> x       via w_down (+ down bias, slot 15)
++bind 0 3 0 0   # input norm: x in place via w_attn_norm
++bind 1 2 0 1 1 8   # qkv: x -> qkv via w_qkv (+ q|k|v bias)
++bind 5 2 2 3 2 12   # o: attn_out -> proj via w_o (+ o bias)
++bind 6 3 3 5   # post norm: proj in place via w_post_norm
++bind 7 2 3 4 3 13   # gate_up: proj -> gate_up via w_gate_up (+ gate|up bias)
++bind 9 2 5 0 4 15   # down: act -> x via w_down (+ down bias)
 +param 0 width
- bind 1 2 0 1 1 8            # qkv:     x      -> qkv     via w_qkv (+ q|k|v bias)
- bind 5 2 2 3 2 12           # o:       attn_out -> proj   via w_o (+ o bias, slot 12)
- bind 6 3 3 5                # post norm: proj in place via w_post_norm
++param 2 head_dim,qkv_w,q_heads,kv_heads
++param 3 head_dim,qkv_w,kv_w,q_heads
 +param 6 width
- bind 7 2 3 4 3 13           # gate_up: proj   -> gate_up via w_gate_up (+ gate|up bias, slot 13)
- bind 9 2 5 0 4 15           # down:    act    -> x       via w_down (+ down bias, slot 15)
  edge 0 1
-@@ -58,6 +62,7 @@ exit 11
+ edge 1 2
+ edge 2 3
+@@ -50,14 +34,14 @@ edge 6 7
+ edge 7 8
+ edge 8 9
+ topo 0 1 2 3 4 5 6 7 8 9
+-
+-# ── template 1: the epilogue, repeated ONCE ──
+ template
++
+ entry 10
+ exit 11
  node 10 0x0000000300000003 0 0 1 0
  node 11 0x0000000200000003 0 0 0 1
- bind 10 3 3 9               # final norm (epilogue): x seeded into proj, normed in place
+-bind 10 3 3 9               # final norm (epilogue): x seeded into proj, normed in place
+-bind 11 2 3 6 10            # lm_head (epilogue): normed -> logits via w_lm_head
++bind 10 3 3 9   # final norm: x seeded into proj, normed in place
++bind 11 2 3 6 10   # lm_head: normed -> logits via w_lm_head
 +param 10 width
- bind 11 2 3 6 10            # lm_head (epilogue): normed -> logits via w_lm_head
  edge 10 11
  topo 10 11
 diff --git a/deploy_policy/dense_llm/families/sliding_window/sliding_window_policy.h b/deploy_policy/dense_llm/families/sliding_window/sliding_window_policy.h
@@ -763,71 +1547,145 @@ index 6883dbc..3347bf3 100644
  
  // The A-side command handler (plugin-side TU:
 diff --git a/deploy_policy/dense_llm/families/softcap/graphs/graph_decode.graph b/deploy_policy/dense_llm/families/softcap/graphs/graph_decode.graph
-index 9d5fa96..bda9930 100644
+index 9d5fa96..e02b1b5 100644
 --- a/deploy_policy/dense_llm/families/softcap/graphs/graph_decode.graph
 +++ b/deploy_policy/dense_llm/families/softcap/graphs/graph_decode.graph
-@@ -17,7 +17,9 @@ exit 9
+@@ -1,19 +1,9 @@
+ twist-graph v1
+-# dense_llm decode — the 'softcap' attention policy's graph: the same chain
+-# and two-template split as graph_prefill.graph (see that file for the node
+-# roles and the slot vocabulary); the prefill/decode duality lives in the op
+-# bodies' caller geometry, not in the graph topology.
+-#
+-# softcap_commands.cpp interprets node 4 as the private softcap attention
+-# opid (0x0200020000000003) and softcap_attention.cu executes it; the module
+-# declaration names dense_llm's private domain so the loader accepts it.
+ name dense.decode
+ module 2 softcap
+ 
+-# ── template 0: the layer chain, repeated num_layers times ──
+ entry 0
+ exit 9
+-# {node_id, op_id64, payload_size, edge_start, edge_count, preds}
  node 0 0x0000000300000003 0 0 1 0
  node 1 0x0000000200000003 0 1 1 1
  node 2 0x0000000c00000003 0 2 1 1
-+param 2 head_dim,qkv_w,q_heads,kv_heads
- node 3 0x0000000500000003 0 3 1 1
-+param 3 head_dim,qkv_w,kv_w,q_heads
- node 4 0x0200020000000003 0 4 1 1
- node 5 0x0000000200000003 0 5 1 1
- node 6 0x0000000300000003 0 6 1 1
-@@ -25,9 +27,11 @@ node 7 0x0000000200000003 0 7 1 1
+@@ -24,12 +14,16 @@ node 6 0x0000000300000003 0 6 1 1
+ node 7 0x0000000200000003 0 7 1 1
  node 8 0x0000000700000003 0 8 1 1
  node 9 0x0000000200000003 0 0 0 1
- bind 0 3 0 0                # input norm: x    in place via w_attn_norm
+-bind 0 3 0 0                # input norm: x    in place via w_attn_norm
+-bind 1 2 0 1 1 8            # qkv:     x      -> qkv     via w_qkv (+ q|k|v bias)
+-bind 5 2 2 3 2 12           # o:       attn_out -> proj   via w_o (+ o bias, slot 12)
+-bind 6 3 3 5                # post norm: proj in place via w_post_norm
+-bind 7 2 3 4 3 13           # gate_up: proj   -> gate_up via w_gate_up (+ gate|up bias, slot 13)
+-bind 9 2 5 0 4 15           # down:    act    -> x       via w_down (+ down bias, slot 15)
++bind 0 3 0 0   # input norm: x in place via w_attn_norm
++bind 1 2 0 1 1 8   # qkv: x -> qkv via w_qkv (+ q|k|v bias)
++bind 5 2 2 3 2 12   # o: attn_out -> proj via w_o (+ o bias)
++bind 6 3 3 5   # post norm: proj in place via w_post_norm
++bind 7 2 3 4 3 13   # gate_up: proj -> gate_up via w_gate_up (+ gate|up bias)
++bind 9 2 5 0 4 15   # down: act -> x via w_down (+ down bias)
 +param 0 width
- bind 1 2 0 1 1 8            # qkv:     x      -> qkv     via w_qkv (+ q|k|v bias)
- bind 5 2 2 3 2 12           # o:       attn_out -> proj   via w_o (+ o bias, slot 12)
- bind 6 3 3 5                # post norm: proj in place via w_post_norm
++param 2 head_dim,qkv_w,q_heads,kv_heads
++param 3 head_dim,qkv_w,kv_w,q_heads
 +param 6 width
- bind 7 2 3 4 3 13           # gate_up: proj   -> gate_up via w_gate_up (+ gate|up bias, slot 13)
- bind 9 2 5 0 4 15           # down:    act    -> x       via w_down (+ down bias, slot 15)
  edge 0 1
-@@ -48,6 +52,7 @@ exit 11
+ edge 1 2
+ edge 2 3
+@@ -40,14 +34,14 @@ edge 6 7
+ edge 7 8
+ edge 8 9
+ topo 0 1 2 3 4 5 6 7 8 9
+-
+-# ── template 1: the epilogue, repeated ONCE ──
+ template
++
+ entry 10
+ exit 11
  node 10 0x0000000300000003 0 0 1 0
  node 11 0x0000000200000003 0 0 0 1
- bind 10 3 3 9               # final norm (epilogue): x seeded into proj, normed in place
+-bind 10 3 3 9               # final norm (epilogue): x seeded into proj, normed in place
+-bind 11 2 3 6 10            # lm_head (epilogue): normed -> logits via w_lm_head
++bind 10 3 3 9   # final norm: x seeded into proj, normed in place
++bind 11 2 3 6 10   # lm_head: normed -> logits via w_lm_head
 +param 10 width
- bind 11 2 3 6 10            # lm_head (epilogue): normed -> logits via w_lm_head
  edge 10 11
  topo 10 11
 diff --git a/deploy_policy/dense_llm/families/softcap/graphs/graph_prefill.graph b/deploy_policy/dense_llm/families/softcap/graphs/graph_prefill.graph
-index 9b5eb9e..b43f64d 100644
+index 9b5eb9e..6246e3b 100644
 --- a/deploy_policy/dense_llm/families/softcap/graphs/graph_prefill.graph
 +++ b/deploy_policy/dense_llm/families/softcap/graphs/graph_prefill.graph
-@@ -20,7 +20,9 @@ exit 9
+@@ -1,22 +1,9 @@
+ twist-graph v1
+-# dense_llm prefill — the 'softcap' attention policy's graph: the same
+-# chain and two-template split as families/gqa/graphs/graph_prefill.graph
+-# (nodes 0-9 layer chain repeated num_layers times, nodes 10-11 epilogue once;
+-# binds are slot references only — no shape fields).
+-#
+-# softcap is the attention logit softcapping feature (tanh(x / cap) * cap).
+-# Node 4 carries this policy's private attention opid
+-# (0x0200020000000003, dep=2 slot=0x200 bf16), interpreted by
+-# softcap_commands.cpp and executed by softcap_attention.cu; the module
+-# declaration below names dense_llm's private domain so the loader accepts
+-# the private opid.
+ name dense.prefill
+ module 2 softcap
+ 
+-# ── template 0: the layer chain, repeated num_layers times ──
+ entry 0
+ exit 9
+-# {node_id, op_id64, payload_size, edge_start, edge_count, preds}
  node 0 0x0000000300000003 0 0 1 0
  node 1 0x0000000200000003 0 1 1 1
  node 2 0x0000000c00000003 0 2 1 1
-+param 2 head_dim,qkv_w,q_heads,kv_heads
- node 3 0x0000000500000003 0 3 1 1
-+param 3 head_dim,qkv_w,kv_w,q_heads
- node 4 0x0200020000000003 0 4 1 1
- node 5 0x0000000200000003 0 5 1 1
- node 6 0x0000000300000003 0 6 1 1
-@@ -35,9 +37,11 @@ node 9 0x0000000200000003 0 0 0 1
- #            6=q_norm 7=k_norm 8=qkv_bias 9=final_norm 10=lm_head
- #            12=o_bias 13=gate_up_bias 15=down_bias (optional epilogue slots)
- bind 0 3 0 0                # input norm: x    in place via w_attn_norm
+@@ -27,19 +14,16 @@ node 6 0x0000000300000003 0 6 1 1
+ node 7 0x0000000200000003 0 7 1 1
+ node 8 0x0000000700000003 0 8 1 1
+ node 9 0x0000000200000003 0 0 0 1
+-# bind — the node binding record (graph-as-data, decoupling Phase 1):
+-#   linear(2):   bind <node> 2 <in_plane> <out_plane> <w_slot> [bias_slot]
+-#   rmsnorm(3):  bind <node> 3 <in_plane> <w_slot>
+-#   planes: 0=x 1=qkv 2=attn_out 3=proj 4=gate_up 5=act 6=logits
+-#   weights: 0=attn_norm 1=qkv 2=o 3=gate_up 4=down 5=post_norm
+-#            6=q_norm 7=k_norm 8=qkv_bias 9=final_norm 10=lm_head
+-#            12=o_bias 13=gate_up_bias 15=down_bias (optional epilogue slots)
+-bind 0 3 0 0                # input norm: x    in place via w_attn_norm
+-bind 1 2 0 1 1 8            # qkv:     x      -> qkv     via w_qkv (+ q|k|v bias)
+-bind 5 2 2 3 2 12           # o:       attn_out -> proj   via w_o (+ o bias, slot 12)
+-bind 6 3 3 5                # post norm: proj in place via w_post_norm
+-bind 7 2 3 4 3 13           # gate_up: proj   -> gate_up via w_gate_up (+ gate|up bias, slot 13)
+-bind 9 2 5 0 4 15           # down:    act    -> x       via w_down (+ down bias, slot 15)
++bind 0 3 0 0   # input norm: x in place via w_attn_norm
++bind 1 2 0 1 1 8   # qkv: x -> qkv via w_qkv (+ q|k|v bias)
++bind 5 2 2 3 2 12   # o: attn_out -> proj via w_o (+ o bias)
++bind 6 3 3 5   # post norm: proj in place via w_post_norm
++bind 7 2 3 4 3 13   # gate_up: proj -> gate_up via w_gate_up (+ gate|up bias)
++bind 9 2 5 0 4 15   # down: act -> x via w_down (+ down bias)
 +param 0 width
- bind 1 2 0 1 1 8            # qkv:     x      -> qkv     via w_qkv (+ q|k|v bias)
- bind 5 2 2 3 2 12           # o:       attn_out -> proj   via w_o (+ o bias, slot 12)
- bind 6 3 3 5                # post norm: proj in place via w_post_norm
++param 2 head_dim,qkv_w,q_heads,kv_heads
++param 3 head_dim,qkv_w,kv_w,q_heads
 +param 6 width
- bind 7 2 3 4 3 13           # gate_up: proj   -> gate_up via w_gate_up (+ gate|up bias, slot 13)
- bind 9 2 5 0 4 15           # down:    act    -> x       via w_down (+ down bias, slot 15)
  edge 0 1
-@@ -58,6 +62,7 @@ exit 11
+ edge 1 2
+ edge 2 3
+@@ -50,14 +34,14 @@ edge 6 7
+ edge 7 8
+ edge 8 9
+ topo 0 1 2 3 4 5 6 7 8 9
+-
+-# ── template 1: the epilogue, repeated ONCE ──
+ template
++
+ entry 10
+ exit 11
  node 10 0x0000000300000003 0 0 1 0
  node 11 0x0000000200000003 0 0 0 1
- bind 10 3 3 9               # final norm (epilogue): x seeded into proj, normed in place
+-bind 10 3 3 9               # final norm (epilogue): x seeded into proj, normed in place
+-bind 11 2 3 6 10            # lm_head (epilogue): normed -> logits via w_lm_head
++bind 10 3 3 9   # final norm: x seeded into proj, normed in place
++bind 11 2 3 6 10   # lm_head: normed -> logits via w_lm_head
 +param 10 width
- bind 11 2 3 6 10            # lm_head (epilogue): normed -> logits via w_lm_head
  edge 10 11
  topo 10 11
 diff --git a/deploy_policy/dense_llm/families/softcap/softcap_policy.h b/deploy_policy/dense_llm/families/softcap/softcap_policy.h
@@ -847,20 +1705,18 @@ index 4000f51..f57926b 100644
  
  // The A-side command handler (plugin-side TU:
 diff --git a/deploy_policy/dense_llm/plugin/dense_resources.h b/deploy_policy/dense_llm/plugin/dense_resources.h
-index c3c6a6d..c4a805f 100644
+index 78d3e88..c4a805f 100644
 --- a/deploy_policy/dense_llm/plugin/dense_resources.h
 +++ b/deploy_policy/dense_llm/plugin/dense_resources.h
-@@ -8,7 +8,9 @@
- #include <contracts/supported_ops.h>
- #include <contracts/bind_schema.h>
+@@ -10,6 +10,7 @@
  #include <families/attention_policies.h>
-+#include <families/callgraph_params.h>
+ #include <families/callgraph_params.h>
  #include <fiber/graph_manager.h>
 +#include <families/param_coverage.h>
  #include <twist/supply_contract.h>
  #include <algorithm>
  #include <chrono>
-@@ -196,6 +198,17 @@ private:
+@@ -197,6 +198,17 @@ private:
          const std::string attention = dir + "/families/" + view.policy->name + "/graphs/" + base;
          return graph_exists(attention) ? attention : dir + "/graphs/" + base;
      }
@@ -878,43 +1734,102 @@ index c3c6a6d..c4a805f 100644
      void load_graphs(const std::string& dir, const std::string& asset_root) {
          const auto view = plugin::active_model_graphs();
          require(view.policy != nullptr, "调用图序列缺失");
-@@ -204,9 +217,14 @@ private:
+@@ -205,13 +217,14 @@ private:
          for (std::size_t gid = 0; gid < n; ++gid)
              graph_paths_[gid] = resolve_graph_path(view, gid, dir, asset_root);
          graph_count_ = n;
+-        // The param table travels with every load: a graph that declares a
+-        // config fact (`bind ... :head_dim`) is refused here if this deployment
 +        // The param table travels with every load: a graph that names a config
 +        // fact (`param <node> head_dim`) is refused here if this deployment
-+        // cannot name it, instead of loading with the dependency dropped.
-+        const fiber::KrtParamTable params = families::params::table();
+         // cannot name it, instead of loading with the dependency dropped.
+         const fiber::KrtParamTable params = families::params::table();
          for (std::size_t gid = 0; gid < n; ++gid)
--            graphs_.load(graph_paths_[gid], view.closure, view.closure_count);
-+            graphs_.load(graph_paths_[gid], view.closure, view.closure_count, params);
+             graphs_.load(graph_paths_[gid], view.closure, view.closure_count, params);
          require(graphs_.count() == n, "调用图序列不完整");
 +        enforce_param_coverage(view.policy);
      }
  public:
      ~DenseResources() noexcept { cleanup(); }
+diff --git a/devtool/callgraph/dense_graphs.cu b/devtool/callgraph/dense_graphs.cu
+index 3af4577..19ec029 100644
+--- a/devtool/callgraph/dense_graphs.cu
++++ b/devtool/callgraph/dense_graphs.cu
+@@ -25,6 +25,7 @@
+ #include <vector>
+ 
+ #include "families/callgraph_dsl.h"
++#include "families/callgraph_params.h"
+ #include "families/gpt_neox/gpt_neox_ops.h"
+ #include "families/gqa/gqa_ops.h"
+ #include "families/head_dim_256/head_dim_256_ops.h"
+@@ -35,6 +36,7 @@
+ #include "fiber/graph_loader.h"
+ 
+ namespace fs = std::filesystem;
++namespace params = twist::dense::families::params;
+ namespace dsl = twist::dense::families::dsl;
+ 
+ namespace {
+@@ -96,8 +98,13 @@ static_assert(kFamilyCount == 7, "the seven chain-shaped families, no more, no l
+ // bias slab).
+ std::string build_residual_chain(const Family& f, bool prefill)
+ {
++    // The generator installs the deployment's param table + required-facts table:
++    // a node whose descriptor reads config geometry is emitted with its facts
++    // named, without the author remembering to. `params()` stays for facts a node
++    // needs beyond the required set.
+     dsl::Graph g(std::string("dense.") + (prefill ? "prefill" : "decode"),
+-                 f.module_domain, f.name, f.closure, f.closure_count);
++                 f.module_domain, f.name, f.closure, f.closure_count,
++                 params::table(), &params::required_for);
+ 
+     // template 0 — the layer chain, repeated num_layers times
+     dsl::Dag& layer = g.template_dag();
+@@ -138,8 +145,13 @@ std::string build_residual_chain(const Family& f, bool prefill)
+ // family's command TU refuses them at command time instead of guessing.
+ std::string build_parallel_chain(const Family& f, bool prefill)
+ {
++    // The generator installs the deployment's param table + required-facts table:
++    // a node whose descriptor reads config geometry is emitted with its facts
++    // named, without the author remembering to. `params()` stays for facts a node
++    // needs beyond the required set.
+     dsl::Graph g(std::string("dense.") + (prefill ? "prefill" : "decode"),
+-                 f.module_domain, f.name, f.closure, f.closure_count);
++                 f.module_domain, f.name, f.closure, f.closure_count,
++                 params::table(), &params::required_for);
+ 
+     dsl::Dag& layer = g.template_dag();
+     layer.op(ne::kGptNeoxLayerNormOp, "ln1: x -> proj");
+@@ -228,8 +240,11 @@ std::string parse_or_reason(const std::string& text, const Family& f)
+     write_file(tmp, text);
+     twist::fiber::ParsedGraph g;
+     std::string err;
++    // The production signature: a graph that declares params needs the
++    // deployment table, otherwise every claim is refused as unverifiable.
+     const bool ok = twist::fiber::GraphLoaderParse(tmp.string(), f.closure,
+-                                                   f.closure_count, g, err);
++                                                   f.closure_count,
++                                                   params::table(), g, err);
+     fs::remove(tmp);
+     return ok ? std::string() : err;
+ }
+@@ -316,8 +331,8 @@ int run_selftest()
+         g.template_dag().linear(Op::Linear, dsl::X, dsl::Qkv, dsl::wQkv)
+             .params({"head_dim"});
+         const std::string text = g.text();
+-        check(text.find(" :head_dim") != std::string::npos,
+-              "P6 a param is emitted as a name");
++        check(text.find("param 0 head_dim") != std::string::npos,
++              "P6 a param is emitted as a name on its own line");
+         check(text.find(" 128") == std::string::npos,
+               "P6b no value is emitted beside the name");
+     }
 diff --git a/kernel/fiber/graph_loader.cpp b/kernel/fiber/graph_loader.cpp
-index 9ac4b9f..bceab86 100644
+index 7f7ad01..bceab86 100644
 --- a/kernel/fiber/graph_loader.cpp
 +++ b/kernel/fiber/graph_loader.cpp
-@@ -52,9 +52,12 @@ bool op_in_closure(KrtOpId64 id, const KrtOpId64* supported, std::size_t n)
- 
- } // namespace
- 
--bool GraphLoaderParse(const std::string& path,
--                      const KrtOpId64* supported, std::size_t n_ops,
--                      ParsedGraph& out, std::string& err)
-+namespace {
-+
-+bool parse_graph(const std::string& path,
-+                 const KrtOpId64* supported, std::size_t n_ops,
-+                 const KrtParamTable* params,
-+                 ParsedGraph& out, std::string& err)
- {
-     std::ifstream f(path);
-     if (!f) return fail(path, "cannot open file", err);
-@@ -183,7 +186,6 @@ bool GraphLoaderParse(const std::string& path,
+@@ -186,50 +186,14 @@ bool parse_graph(const std::string& path,
              n.predecessor_count = static_cast<std::uint16_t>(preds);
              ++ct.num_nodes;
          } else if (kw == "bind") {
@@ -922,12 +1837,67 @@ index 9ac4b9f..bceab86 100644
              constexpr std::size_t kMaxBindWords = 16;
              unsigned long long node_v = 0;
              if (!(is >> node_v) || node_v >= KRT_DAG_MAX_NODES)
-@@ -207,8 +209,69 @@ bool GraphLoaderParse(const std::string& path,
+                 return fail(path, "line " + std::to_string(line_no) +
+                             ": bad bind node", err);
+-            // Words and the optional param clause are separated by ':', so
+-            // the word loop stops there instead of consuming the names as
+-            // numbers (a name is not a number: that IS the contract).
+             std::vector<std::uint32_t> words;
+-            std::vector<std::string> names;
+-            std::string tok;
+-            bool in_params = false;
+-            while (is >> tok) {
+-                if (!in_params && tok[0] == ':') {
+-                    in_params = true;
+-                    tok.erase(0, 1);           // the ':' itself is the separator
+-                    if (tok.empty()) continue;
+-                }
+-                if (in_params) {
+-                    // Comma list; a name may not be empty (a trailing comma is
+-                    // accepted, a double comma is not).
+-                    std::size_t start = 0;
+-                    while (start <= tok.size()) {
+-                        const std::size_t comma = tok.find(',', start);
+-                        const std::string name = tok.substr(
+-                            start, comma == std::string::npos ? std::string::npos
+-                                                              : comma - start);
+-                        if (name.empty())
+-                            return fail(path, "line " + std::to_string(line_no) +
+-                                        ": empty param name in '" + tok + "'", err);
+-                        names.push_back(name);
+-                        if (comma == std::string::npos) break;
+-                        start = comma + 1;
+-                    }
+-                    continue;
+-                }
+-                unsigned long long w = 0;
+-                for (const char c : tok) {
+-                    if (c < '0' || c > '9')
+-                        return fail(path, "line " + std::to_string(line_no) +
+-                                    ": bad bind word '" + tok + "'", err);
+-                    w = w * 10ull + static_cast<unsigned long long>(c - '0');
+-                }
++            unsigned long long w = 0;
++            while (is >> w) {
+                 if (w > 0xFFFFFFFFull)
+                     return fail(path, "line " + std::to_string(line_no) +
+                                 ": bad bind word", err);
+@@ -245,21 +209,51 @@ bool parse_graph(const std::string& path,
                  return fail(path, "line " + std::to_string(line_no) +
                              ": duplicate bind for node " +
                              std::to_string(node_v), err);
--            (void)ct;  // ct is used above for node table, not here
-             g.bindings[cur][node_v] = std::move(words);
+-            // ── param clause ──
+-            // Names are resolved here or the graph is refused: a dependency the
+-            // deployment cannot name is a dependency it cannot supply.
+-            if (!names.empty()) {
+-                if (params == nullptr || params->empty())
+-                    return fail(path, "line " + std::to_string(line_no) +
+-                                ": graph declares params ('" + line + "') but this "
+-                                "load path supplied no param table", err);
+-                std::uint32_t mask = 0;
+-                for (const std::string& n : names) {
+-                    const int id = params->find(n);
++            g.bindings[cur][node_v] = std::move(words);
 +        } else if (kw == "param") {
 +            // param <node> <name>[,<name>...] — the config facts this node's
 +            // geometry depends on. A SEPARATE line from bind, on purpose: bind
@@ -968,24 +1938,30 @@ index 9ac4b9f..bceab86 100644
 +                        return fail(path, "line " + std::to_string(line_no) +
 +                                    ": empty param name in '" + tok + "'", err);
 +                    const int id = params->find(name);
-+                    if (id < 0)
-+                        return fail(path, "line " + std::to_string(line_no) +
+                     if (id < 0)
+                         return fail(path, "line " + std::to_string(line_no) +
+-                                    ": undeclared param '" + n + "' (the deployment's "
+-                                    "param table does not name it)", err);
 +                                    ": undeclared param '" + name + "' (the "
 +                                    "deployment's param table does not name it)", err);
-+                    if (id > 31)
-+                        return fail(path, "line " + std::to_string(line_no) +
-+                                    ": param id " + std::to_string(id) +
-+                                    " exceeds the 32 bits of param_mask", err);
-+                    const std::uint32_t bit = 1u << id;
-+                    if (mask & bit)
-+                        return fail(path, "line " + std::to_string(line_no) +
+                     if (id > 31)
+                         return fail(path, "line " + std::to_string(line_no) +
+                                     ": param id " + std::to_string(id) +
+@@ -267,13 +261,17 @@ bool parse_graph(const std::string& path,
+                     const std::uint32_t bit = 1u << id;
+                     if (mask & bit)
+                         return fail(path, "line " + std::to_string(line_no) +
+-                                    ": duplicate param '" + n + "'", err);
 +                                    ": duplicate param '" + name + "'", err);
-+                    mask |= bit;
+                     mask |= bit;
 +                    ++seen;
 +                    if (comma == std::string::npos) break;
 +                    start = comma + 1;
-+                }
-+            }
+                 }
+-                g.param_mask[cur][node_v] = mask;
+             }
+-            (void)ct;  // ct is used above for node table, not here
+-            g.bindings[cur][node_v] = std::move(words);
 +            if (seen == 0)
 +                return fail(path, "line " + std::to_string(line_no) +
 +                            ": param needs at least one name", err);
@@ -993,237 +1969,57 @@ index 9ac4b9f..bceab86 100644
          } else if (kw == "edge") {
              KrtDagTemplate& ct = g.templates[cur];
              if (ct.num_edges >= KRT_DAG_MAX_EDGES)
-@@ -305,12 +368,29 @@ bool GraphLoaderParse(const std::string& path,
-     return true;
- }
- 
-+} // namespace
-+
-+bool GraphLoaderParse(const std::string& path,
-+                      const KrtOpId64* supported, std::size_t n_ops,
-+                      ParsedGraph& out, std::string& err)
-+{
-+    return parse_graph(path, supported, n_ops, nullptr, out, err);
-+}
-+
-+bool GraphLoaderParse(const std::string& path,
-+                      const KrtOpId64* supported, std::size_t n_ops,
-+                      const KrtParamTable& params,
-+                      ParsedGraph& out, std::string& err)
-+{
-+    return parse_graph(path, supported, n_ops, &params, out, err);
-+}
-+
- // Inspection overload: parse WITHOUT a deployment closure (devtool DOT
- // exporter). Production paths always use the closure overload above.
- bool GraphLoaderParse(const std::string& path,
-                       ParsedGraph& out, std::string& err)
- {
--    return GraphLoaderParse(path, nullptr, 0, out, err);
-+    return parse_graph(path, nullptr, 0, nullptr, out, err);
- }
- 
- } // namespace twist::fiber
 diff --git a/kernel/fiber/graph_loader.h b/kernel/fiber/graph_loader.h
-index b798127..7f75764 100644
+index 51a9136..7f75764 100644
 --- a/kernel/fiber/graph_loader.h
 +++ b/kernel/fiber/graph_loader.h
-@@ -12,6 +12,8 @@
+@@ -10,10 +10,10 @@
+ //   entry <node>            entry node id
+ //   exit  <node>            exit node id
  //   node <id> <op_id64 hex> <payload_size> <edge_start> <edge_count> <preds>
- //   bind <node> <family u32> <words...>   per-node binding record words
+-//   bind <node> <family u32> <words...> [ : <param>[,<param>...] ]
+-//                                    per-node binding record words, plus the
+-//                                    named facts this node depends on
++//   bind <node> <family u32> <words...>   per-node binding record words
  //                                    (graph-as-data, decoupling Phase 1)
 +//   param <node> <name>[,<name>...]  the config facts this node's geometry
 +//                                    depends on (names, never values)
  //   module <domain> [name]  module dependency: the domain byte of the
  //                                    private module this graph's private
  //                                    nodes belong to (omitted = public only)
-@@ -55,6 +57,21 @@
+@@ -57,9 +57,9 @@
  // words and uploads resolved records (dense_llm's linear binding is
  // the first consumer).
  //
+-// param clause (append, 2026-12-29): a bind line may end with ':' and a
+-// comma-separated list of PARAMETER NAMES — the config facts this node's
+-// geometry depends on, e.g. `bind 3 2 0 1 5 :head_dim,kv_lora`. They are
 +// param line (append, 2026-12-29): a graph may name, per node, the PARAMETER
 +// NAMES — the config facts this node's geometry depends on, e.g.
 +// `param 8 head_dim,kv_lora`. They are
-+// NAMES, never values: a graph that carried the number would be a second
-+// solver beside config -> facts -> DenseGeom, and the two would drift with
-+// nobody able to say which one a run used. The loader stays
-+// vocabulary-free by resolving names through a table the DEPLOYMENT supplies
-+// (KrtParamTable): an unknown name is rejected with the name in the error,
-+// and a graph that declares params on a load path with no table is rejected
-+// rather than silently ignored — an undeclared dependency cannot be resolved
-+// at load time, the same ruling the module line already follows.
-+// The resolved bits land in ParsedGraph::param_mask[template][node]; the
-+// deployment client turns each bit into the config value and refuses a graph
-+// whose facts cannot supply it.
-+//
- // Closure contract: every node op's FAMILY (opid, [63:32]) must appear
- // in the deployment's supported-op table, or the graph is rejected WITH
- // the offending op identity in the error string. Namespace bits are not
-@@ -74,6 +91,32 @@
- 
- namespace twist::fiber {
- 
-+// One named config fact a graph may depend on. The name is what graphs say;
-+// the id is its bit in ParsedGraph::param_mask (0..31). The deployment owns
-+// the table: the loader never learns what a name means, only whether it is
-+// declared.
-+struct KrtParamName {
-+    const char*   name;
-+    std::uint32_t id;
-+};
-+
-+struct KrtParamTable {
-+    const KrtParamName* rows  = nullptr;
-+    std::size_t         count = 0;
-+
-+    bool empty() const noexcept { return rows == nullptr || count == 0; }
-+
-+    // -1 = not declared. The loader reports the name, the deployment owner of
-+    // the table fixes the table (one place to add a fact, like one place to
-+    // solve it).
-+    int find(const std::string& name) const noexcept
-+    {
-+        for (std::size_t i = 0; i < count; ++i)
-+            if (name == rows[i].name) return static_cast<int>(rows[i].id);
-+        return -1;
-+    }
-+};
-+
- struct ParsedGraph {
-     // No id: identity is positional (see the format note above).
-     // GraphManager assigns the step number in load order.
-@@ -104,6 +147,13 @@ struct ParsedGraph {
-     // migration without breaking v1 graph files.
-     std::vector<std::uint32_t> bindings[KRT_PROGRAM_MAX_TEMPLATES][KRT_DAG_MAX_NODES];
- 
-+    // Named config facts each node depends on, as a bit mask over the
-+    // deployment's KrtParamTable ids (bit i = param id i). Empty = the node
-+    // needs no config fact beyond its slots. Loader guarantees: a name was
-+    // resolved against the supplied table, ids are < 32, no duplicate name on
-+    // one node.
-+    std::uint32_t param_mask[KRT_PROGRAM_MAX_TEMPLATES][KRT_DAG_MAX_NODES] = {};
-+
-     // Convenience: first template (backward compat for single-template
-     // deployments — dense_llm / wavetable never touch templates[1]).
-     const KrtDagTemplate& tpl() const { return templates[0]; }
-@@ -117,6 +167,15 @@ bool GraphLoaderParse(const std::string& path,
-                       const KrtOpId64* supported, std::size_t n_ops,
-                       ParsedGraph& out, std::string& err);
- 
-+// Closure + deployment param table. This is the production signature for a
-+// deployment whose graphs declare params: the table is what turns a name into
-+// a checkable dependency. Passing the 4-argument overload above instead is
-+// only correct for graphs with no param clause.
-+bool GraphLoaderParse(const std::string& path,
-+                      const KrtOpId64* supported, std::size_t n_ops,
-+                      const KrtParamTable& params,
-+                      ParsedGraph& out, std::string& err);
-+
- // Inspection overload (devtool DOT exporter, design §7.1): structural
- // parse WITHOUT the deployment closure. Production paths must use the
- // closure overload above.
-diff --git a/kernel/fiber/graph_manager.h b/kernel/fiber/graph_manager.h
-index 8fda2ca..aeb3089 100644
---- a/kernel/fiber/graph_manager.h
-+++ b/kernel/fiber/graph_manager.h
-@@ -35,6 +35,21 @@ public:
-     std::uint32_t load(const std::string& path,
-                        const KrtOpId64* supported_ops, std::size_t n_ops);
- 
-+    // Same, plus the deployment's param table. Graphs that declare params
-+    // (`bind ... :head_dim`) MUST come through here: the 3-argument overload
-+    // supplies no table and therefore refuses a graph with a param clause,
-+    // instead of loading it with the dependency silently dropped.
-+    std::uint32_t load(const std::string& path,
-+                       const KrtOpId64* supported_ops, std::size_t n_ops,
-+                       const KrtParamTable& params);
-+
-+    // Named config facts one node declared, as the mask ParsedGraph carries.
-+    // Empty when the step/node is absent or the node declared none -- callers
-+    // that need "none" to be distinguishable from "absent" check host_template()
-+    // first.
-+    std::uint32_t node_param_mask(std::uint32_t step, std::uint32_t template_idx,
-+                                  std::uint32_t node) const;
-+
-     // step -> handle; kGraphHandleNone when absent (step not loaded).
-     std::uint32_t resolve(std::uint32_t step) const;
- 
-diff --git a/kernel/fiber/host/graph_manager_host.cpp b/kernel/fiber/host/graph_manager_host.cpp
-index 4bf70df..a849b3d 100644
---- a/kernel/fiber/host/graph_manager_host.cpp
-+++ b/kernel/fiber/host/graph_manager_host.cpp
-@@ -82,6 +82,36 @@ std::uint32_t GraphManager::load(const std::string& path,
-     return step;
- }
- 
-+std::uint32_t GraphManager::load(const std::string& path,
-+                                 const KrtOpId64* supported_ops,
-+                                 std::size_t n_ops,
-+                                 const KrtParamTable& params)
-+{
-+    const auto it = by_path_.find(path);
-+    if (it != by_path_.end())
-+        return it->second;
-+
-+    ParsedGraph parsed;
-+    std::string err;
-+    if (!GraphLoaderParse(path, supported_ops, n_ops, params, parsed, err))
-+        throw std::runtime_error(err);
-+
-+    const std::uint32_t step = static_cast<std::uint32_t>(steps_.size());
-+    steps_.push_back(Entry{kHostHandleBit | step, std::move(parsed)});
-+    by_path_.emplace(path, step);
-+    return step;
-+}
-+
-+std::uint32_t GraphManager::node_param_mask(std::uint32_t step,
-+                                            std::uint32_t template_idx,
-+                                            std::uint32_t node) const
-+{
-+    if (step >= steps_.size()) return 0u;
-+    const ParsedGraph& g = steps_[step].parsed;
-+    if (template_idx >= g.num_templates || node >= KRT_DAG_MAX_NODES) return 0u;
-+    return g.param_mask[template_idx][node];
-+}
-+
- std::uint32_t GraphManager::resolve(std::uint32_t step) const
- {
-     return (step < steps_.size()) ? steps_[step].handle : kGraphHandleNone;
-diff --git a/kernel/test/CMakeLists.txt b/kernel/test/CMakeLists.txt
-index 9131d37..d34d28b 100644
---- a/kernel/test/CMakeLists.txt
-+++ b/kernel/test/CMakeLists.txt
-@@ -1022,3 +1022,19 @@ endforeach()
- # those assets live under the policy asset root <build>/lib/dense_llm.
- set_tests_properties(twist_host_walk_real_rig twist_dense_a_image PROPERTIES
-     WORKING_DIRECTORY "${CMAKE_BINARY_DIR}/lib/dense_llm")
-+
-+# ── 图参数子句（bind ... :name）rig ─────────────────────────────────────────
-+# host-only：只要 graph_loader.cpp 和纯数据头，不碰 CUDA 也不碰 deployment。
-+# 判据是 5 条向量——1 条接受 + 4 条必须拒绝；只接受的话，一个"忽略子句"的
-+# 解析器也能全过。
-+add_executable(twist_graph_param_rig
-+    ${CMAKE_CURRENT_SOURCE_DIR}/graph_param_rig.cpp
-+    ${CMAKE_CURRENT_SOURCE_DIR}/../fiber/graph_loader.cpp)
-+target_include_directories(twist_graph_param_rig PRIVATE
-+    ${CMAKE_CURRENT_SOURCE_DIR}/..
-+    ${CMAKE_CURRENT_SOURCE_DIR}/../../sdk/include)
-+target_compile_features(twist_graph_param_rig PRIVATE cxx_std_20)
-+if(MSVC)
-+    target_compile_options(twist_graph_param_rig PRIVATE /utf-8 /W4 /WX)
-+endif()
-+add_test(NAME twist_graph_param_rig COMMAND twist_graph_param_rig)
+ // NAMES, never values: a graph that carried the number would be a second
+ // solver beside config -> facts -> DenseGeom, and the two would drift with
+ // nobody able to say which one a run used. The loader stays
 diff --git a/kernel/test/graph_param_rig.cpp b/kernel/test/graph_param_rig.cpp
-new file mode 100644
-index 0000000..a23e8aa
---- /dev/null
+index 1f0b806..a23e8aa 100644
+--- a/kernel/test/graph_param_rig.cpp
 +++ b/kernel/test/graph_param_rig.cpp
-@@ -0,0 +1,367 @@
+@@ -1,44 +1,77 @@
+-// graph_param_rig — a bind line may name its config facts; nothing else may.
 +// graph_param_rig — a graph names the config facts its nodes read; a policy
 +// that serves several checkpoints must be told every one of them.
-+//
+ //
+-// Five vectors, four of them refusals. The acceptances alone would prove almost
+-// nothing (a parser that ignores the clause passes them), so the refusals are
+-// the judgment: an undeclared name, a param with no table, a NUMBER written
+-// where a name belongs, and a duplicate on one node.
 +// Two layers, because they fail differently:
-+//
+ //
+-//   P1 accept   `:head_dim` with the deployment table   -> mask bit 1, load path ok
+-//   N1 refuse   `:kv_lora`  not in the table            -> "undeclared param"
+-//   N2 refuse   `:head_dim` with no table on the path    -> "no param table"
+-//   N3 refuse   `:24`       a value, not a name         -> "undeclared param '24'"
+-//   N4 refuse   `:head_dim,head_dim` duplicate          -> "duplicate param"
 +//   loader      `param <node> <name>[,<name>...]` — names only. The acceptances
 +//               alone would prove almost nothing (a parser that ignores the
 +//               clause passes them), so the judgment is in the refusals: an
@@ -1234,49 +2030,54 @@ index 0000000..a23e8aa
 +//               something total checks it. required_for() says which facts a
 +//               family's descriptor actually reads (cited per row); a policy
 +//               with kAttentionPolicyServesManyWidths must satisfy it.
-+//
+ //
+-// Host-only: compiles without CUDA, links nothing.
 +// Host-only: compiles without CUDA, links nothing. `--audit <families root>`
 +// reports, per graph asset, which nodes would fail that coverage rule.
-+#include <cstdio>
-+#include <cstdlib>
+ #include <cstdio>
+ #include <cstdlib>
 +#include <cstring>
 +#include <filesystem>
-+#include <string>
-+#include <vector>
+ #include <string>
+ #include <vector>
 +#include <algorithm>
-+
-+#include <kruntime/krt_op_id64.h>
-+#include <fiber/graph_loader.h>
+ 
+ #include <kruntime/krt_op_id64.h>
+ #include <fiber/graph_loader.h>
 +#include <families/callgraph_params.h>
 +#include <families/param_coverage.h>
 +#include <fiber/graph_manager.h>
-+
-+namespace {
-+
+ 
+ namespace {
+ 
 +using twist::dense::families::params::kParamCount;
 +using twist::dense::families::params::kParamNames;
 +using twist::dense::families::params::missing_for;
 +using twist::dense::families::params::names_of;
 +using twist::dense::families::params::required_for;
-+using twist::fiber::GraphLoaderParse;
-+using twist::fiber::KrtParamName;
-+using twist::fiber::KrtParamTable;
-+using twist::fiber::ParsedGraph;
-+
+ using twist::fiber::GraphLoaderParse;
+ using twist::fiber::KrtParamName;
+ using twist::fiber::KrtParamTable;
+ using twist::fiber::ParsedGraph;
+ 
+-constexpr std::uint32_t kLinearFamily = 2;
+-constexpr KrtOpId64 kLinearId = 0x0000000200000003ull;   // family 2 | ns 0 | bf16
 +constexpr KrtOpId64 kLinearId   = 0x0000000200000003ull;   // family 2
 +constexpr KrtOpId64 kAttnCoreId = 0x0000000600000003ull;   // family 6
-+
+ 
+-const KrtOpId64 kClosure[] = {kLinearId};
 +const KrtOpId64 kClosure[] = {kLinearId, kAttnCoreId};
-+
+ 
 +// A two-family table so the rig does not borrow the deployment's: the loader is
 +// supposed to stay vocabulary-free, and a rig that reused the real names could
 +// not tell "the loader knows the name" from "the table happens to have it".
-+constexpr KrtParamName kNames[] = {
-+    {"head_dim", 1},
-+    {"width",    0},
-+};
-+const KrtParamTable kTable{kNames, 2};
-+
+ constexpr KrtParamName kNames[] = {
+     {"head_dim", 1},
+     {"width",    0},
+ };
+ const KrtParamTable kTable{kNames, 2};
+ 
+-std::string graph_text(const std::string& clause)
 +std::string write_tmp(const char* tag, const std::string& text)
 +{
 +    const std::string path = std::string("/tmp/graph_param_rig_") + tag + ".graph";
@@ -1293,23 +2094,34 @@ index 0000000..a23e8aa
 +// One Linear node; the param line is appended verbatim so each vector can try a
 +// different spelling without a second template.
 +std::string linear_graph(const std::string& param_line)
-+{
-+    std::string t;
-+    t += "twist-graph v1\n";
-+    t += "name param_rig\n";
-+    t += "entry 0\n";
-+    t += "exit 0\n";
-+    t += "node 0 0x0000000200000003 0 0 0 0\n";
+ {
+     std::string t;
+     t += "twist-graph v1\n";
+@@ -46,22 +79,25 @@ std::string graph_text(const std::string& clause)
+     t += "entry 0\n";
+     t += "exit 0\n";
+     t += "node 0 0x0000000200000003 0 0 0 0\n";
+-    t += "bind 0 2 0 1 2" + clause + "\n";
 +    t += "bind 0 2 0 1 2\n";
 +    t += param_line;
-+    t += "topo 0\n";
-+    return t;
-+}
-+
+     t += "topo 0\n";
+     return t;
+ }
+ 
+-std::string write_tmp(const char* tag, const std::string& text)
 +// One AttentionCore node: it carries no bind record, which is the point — the
 +// nodes that read geometry have no record to hang a clause on.
 +std::string attn_graph(const std::string& param_line)
-+{
+ {
+-    const std::string path = std::string("/tmp/graph_param_rig_") + tag + ".graph";
+-    std::FILE* f = std::fopen(path.c_str(), "wb");
+-    if (f == nullptr) {
+-        std::perror("fopen");
+-        std::exit(2);
+-    }
+-    std::fwrite(text.data(), 1, text.size(), f);
+-    std::fclose(f);
+-    return path;
 +    std::string t;
 +    t += "twist-graph v1\n";
 +    t += "name coverage_rig\n";
@@ -1319,32 +2131,24 @@ index 0000000..a23e8aa
 +    t += param_line;
 +    t += "topo 0\n";
 +    return t;
-+}
-+
-+int failures = 0;
-+
-+void expect(bool ok, const char* what, const std::string& why)
-+{
-+    if (ok) {
-+        std::printf("[ok]   %s\n", what);
-+    } else {
-+        std::printf("[FAIL] %s -- %s\n", what, why.c_str());
-+        ++failures;
-+    }
-+}
-+
-+void expect_refuse(const char* what, const std::string& text, bool with_table,
-+                   const char* must_contain)
-+{
-+    const std::string path = write_tmp(what, text);
-+    ParsedGraph g;
-+    std::string err;
+ }
+ 
+ int failures = 0;
+@@ -82,43 +118,245 @@ void expect_refuse(const char* what, const std::string& text, bool with_table,
+     const std::string path = write_tmp(what, text);
+     ParsedGraph g;
+     std::string err;
+-    bool ok = false;
+-    if (with_table)
+-        ok = GraphLoaderParse(path, kClosure, 1, kTable, g, err);
+-    else
+-        ok = GraphLoaderParse(path, kClosure, 1, g, err);
 +    const bool ok = with_table ? GraphLoaderParse(path, kClosure, 2, kTable, g, err)
 +                               : GraphLoaderParse(path, kClosure, 2, g, err);
-+    const bool named = err.find(must_contain) != std::string::npos;
-+    expect(!ok && named, what, ok ? "accepted an invalid graph" : ("wrong reason: " + err));
-+}
-+
+     const bool named = err.find(must_contain) != std::string::npos;
+     expect(!ok && named, what, ok ? "accepted an invalid graph" : ("wrong reason: " + err));
+ }
+ 
 +// ── audit: which real graph nodes would fail the coverage rule ──────────────
 +int audit(const std::string& root)
 +{
@@ -1491,33 +2295,44 @@ index 0000000..a23e8aa
 +    return failures == 0 ? 0 : 1;
 +}
 +
-+} // namespace
-+
+ } // namespace
+ 
+-int main()
 +int main(int argc, char** argv)
-+{
+ {
 +    if (argc == 3 && std::strcmp(argv[1], "--audit") == 0)
 +        return audit(argv[2]);
 +    if (argc == 3 && std::strcmp(argv[1], "--coverage") == 0)
 +        return coverage(argv[2]);
 +
-+    std::printf("=== graph param rig (host only) ===\n");
-+
+     std::printf("=== graph param rig (host only) ===\n");
+ 
+-    {   // P1: a declared name resolves into the mask
+-        const std::string path = write_tmp("p1", graph_text(" :head_dim"));
 +    {   // P1: a declared name resolves into the mask, and the table is what did it
 +        const std::string path = write_tmp("p1", linear_graph("param 0 head_dim\n"));
-+        ParsedGraph g;
-+        std::string err;
+         ParsedGraph g;
+         std::string err;
+-        const bool ok = GraphLoaderParse(path, kClosure, 1, kTable, g, err);
 +        const bool ok = GraphLoaderParse(path, kClosure, 2, kTable, g, err);
-+        expect(ok, "P1 accept declared param", err);
-+        if (ok)
-+            expect(g.param_mask[0][0] == (1u << 1), "P1 mask bit",
-+                   "mask " + std::to_string(g.param_mask[0][0]) + " != 2");
-+        ParsedGraph g2;
-+        std::string err2;
+         expect(ok, "P1 accept declared param", err);
+         if (ok)
+             expect(g.param_mask[0][0] == (1u << 1), "P1 mask bit",
+                    "mask " + std::to_string(g.param_mask[0][0]) + " != 2");
+-        // and the same file must be refused on the table-less path
+         ParsedGraph g2;
+         std::string err2;
+-        const bool ok2 = GraphLoaderParse(path, kClosure, 1, g2, err2);
+-        expect(!ok2 && err2.find("no param table") != std::string::npos,
 +        const bool ok2 = GraphLoaderParse(path, kClosure, 2, g2, err2);
 +        expect(!ok2 && err2.find("param table") != std::string::npos,
-+               "P1b refuse same graph without a table", err2);
-+    }
-+
+                "P1b refuse same graph without a table", err2);
+     }
+ 
+-    expect_refuse("N1 undeclared name", graph_text(" :kv_lora"), true, "undeclared param");
+-    expect_refuse("N2 no table on path", graph_text(" :head_dim"), false, "no param table");
+-    expect_refuse("N3 value instead of name", graph_text(" :24"), true, "undeclared param");
+-    expect_refuse("N4 duplicate name", graph_text(" :head_dim,head_dim"), true,
 +    expect_refuse("N1 undeclared name", linear_graph("param 0 kv_lora\n"), true,
 +                  "undeclared param");
 +    expect_refuse("N2 no table on path", linear_graph("param 0 head_dim\n"), false,
@@ -1525,7 +2340,7 @@ index 0000000..a23e8aa
 +    expect_refuse("N3 value instead of name", linear_graph("param 0 24\n"), true,
 +                  "undeclared param");
 +    expect_refuse("N4 duplicate name", linear_graph("param 0 head_dim,head_dim\n"), true,
-+                  "duplicate param");
+                   "duplicate param");
 +    expect_refuse("N5 param for an undeclared node", linear_graph("param 7 head_dim\n"), true,
 +                  "has not declared");
 +    expect_refuse("N6 param with no names", linear_graph("param 0\n"), true,
@@ -1578,14 +2393,9 @@ index 0000000..a23e8aa
 +        expect(required_for(999u) == 0u, "P6c unknown family asks for nothing",
 +               "required_for(999) != 0");
 +    }
-+
-+    if (failures == 0) {
-+        std::printf("graph param rig: PASS\n");
-+    } else {
-+        std::printf("graph param rig: FAIL (%d)\n", failures);
-+    }
-+    return failures == 0 ? 0 : 1;
-+}
+ 
+     if (failures == 0) {
+         std::printf("graph param rig: PASS\n");
 -- 
 2.34.1
 
