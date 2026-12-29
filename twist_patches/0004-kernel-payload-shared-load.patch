@@ -1,4 +1,4 @@
-From ef77a80db1c26d123e1a7a4139772d09931f4b86 Mon Sep 17 00:00:00 2001
+From 922f402a1da2768319c4ec25b4adbb323721b599 Mon Sep 17 00:00:00 2001
 From: octo <octo@localhost>
 Date: Tue, 29 Dec 2026 08:17:11 +0800
 Subject: [PATCH] =?UTF-8?q?kernel/twist:=20payload=20=E5=85=B1=E4=BA=AB?=
@@ -20,7 +20,8 @@ module，公共代码只占一份。仓库里此前没有任何 loader 实现（
 - modules/utils/paths.h：bin/ 下 PTX 成员的约定名成为唯一出处
   （<bin>/<role>/ops/<role>_ops.ptx、<bin>/_shared/ops/shared_ops.ptx）。ops/
   单列子目录，是因为 .so 是 SASS 预编路径、.ptx 是 load-time link 路径，两条
-  路径并存期间谁都不覆盖谁。
+  路径并存期间谁都不覆盖谁。新增 kernel_role_dir/kernel_shared_dir/
+  kernel_role_ptx/kernel_shared_ptx，仍只拼路径不碰文件系统。
 - kernel/twist/krt_module_pool_plan.cpp：plan 层，只读文件不碰驱动。模式由文件
   里的事实决定——私有成员有没有 .extern → link_at_load / independent——而不是由
   开关决定；开关会把"漏配"变成静默的重复装载。plan 到 load 之间文件被换掉用
@@ -28,35 +29,78 @@ module，公共代码只占一份。仓库里此前没有任何 loader 实现（
 - kernel/twist/krt_module_pool.cpp：驱动侧。驱动 API 走 dlopen/LoadLibrary 运行时
   解析，缺哪个入口就报哪个名字；module 按 (context, 成员 sha) 复用，公共 module
   按 sha 引用计数而不是按 role。
-- kernel/test/krt_module_plan_rig.cpp：22 条判据，不需要 GPU、不需要驱动。
+- 构建接线：kernel/twist/CMakeLists.txt 新 target twist_module_pool（STATIC），
+  kernel/CMakeLists 挂 add_subdirectory(twist)（在 modules 与 CUDAToolkit 之后），
+  deploy_policy/dense_llm 的 twist_dense_host PUBLIC 链它——PUBLIC 是因为将来驱动
+  payload 的 B 侧入口链的是 dense_host；STATIC archive 里没人引用的成员不会被拉
+  进来，所以现在无调用方时零成本。cuda.h 只在驱动 TU 用，故 CUDA::cudart 走
+  PRIVATE：只做 plan 的调用方不被拖进 CUDA 头。
+- kernel/test/krt_module_plan_rig.cpp：22 条判据 + ctest 一项，rig 走 archive，
+  与部署同一条接法。
 
 判据（本机实测，无 GPU）：
-- plan：independent/link_at_load 两条模式、entry 集合对拍（缺一个/多一个都失败且
-  两边列名字）、缓存键随 shared 内容与 arch 变化；
-- 负向量：.extern 而无公共成员、成员缺失、非 PTX、无 .entry，各自报错且错误文本
-  点出原因；
-- 运行时契约：acquire 失败必须带原因（本机实测输出 "cannot open the CUDA driver
+- plan：两条模式、entry 集合对拍（缺一个/多一个都失败且两边列名字）、缓存键随
+  shared 内容与 arch 变化；
+- 负向量：.extern 而无公共成员、成员缺失、非 PTX、无 .entry，各自报错且点名原因；
+- 运行时契约：acquire 失败必须带原因（本机实测 "cannot open the CUDA driver
   library (libcuda.so.1 / libcuda.so)"），且不许成功返回空 module；
-- 驱动 TU 编译通过（无 libcuda 也能编译，因为不链它）。
+- CMake：kernel/twist/CMakeLists.txt 的目标结构在本机以 IMPORTED CUDA target 顶替
+  后实测能编出 libtwist_module_pool.a、rig 链 archive 跑 22/22。
 ---
- kernel/test/CMakeLists.txt            |  22 ++
- kernel/test/krt_module_plan_rig.cpp   | 260 +++++++++++++++
- kernel/twist/krt_module_pool.cpp      | 451 ++++++++++++++++++++++++++
- kernel/twist/krt_module_pool.h        | 137 ++++++++
- kernel/twist/krt_module_pool_plan.cpp | 239 ++++++++++++++
- modules/utils/paths.cpp               |  36 ++
- modules/utils/paths.h                 |  20 ++
- 7 files changed, 1165 insertions(+)
+ deploy_policy/dense_llm/CMakeLists.txt |   6 +-
+ kernel/CMakeLists.txt                  |   4 +
+ kernel/test/CMakeLists.txt             |  19 ++
+ kernel/test/krt_module_plan_rig.cpp    | 260 ++++++++++++++
+ kernel/twist/CMakeLists.txt            |  28 ++
+ kernel/twist/krt_module_pool.cpp       | 451 +++++++++++++++++++++++++
+ kernel/twist/krt_module_pool.h         | 137 ++++++++
+ kernel/twist/krt_module_pool_plan.cpp  | 239 +++++++++++++
+ modules/utils/paths.cpp                |  36 ++
+ modules/utils/paths.h                  |  20 ++
+ 10 files changed, 1199 insertions(+), 1 deletion(-)
  create mode 100644 kernel/test/krt_module_plan_rig.cpp
+ create mode 100644 kernel/twist/CMakeLists.txt
  create mode 100644 kernel/twist/krt_module_pool.cpp
  create mode 100644 kernel/twist/krt_module_pool.h
  create mode 100644 kernel/twist/krt_module_pool_plan.cpp
 
+diff --git a/deploy_policy/dense_llm/CMakeLists.txt b/deploy_policy/dense_llm/CMakeLists.txt
+index 32f979b..f18adf2 100644
+--- a/deploy_policy/dense_llm/CMakeLists.txt
++++ b/deploy_policy/dense_llm/CMakeLists.txt
+@@ -210,7 +210,11 @@ twist_sdk_family_include_dirs(twist_dense_host)
+ # no CUDA and no framework dependency of its own (its only link is the
+ # toolbox's include root and the PRIVATE third-party front-end).
+ target_link_libraries(twist_dense_host PUBLIC twist_contract_global twist_utils
+-    twist_modules)
++    twist_modules
++    # kernel payload 的加载器（kernel/twist）。PUBLIC 而不是 PRIVATE：将来驱动
++    # payload 的 B 侧入口链的是 twist_dense_host，它得看得见这个 archive。STATIC
++    # archive 里未被引用的成员不会被拉进来，所以现在还无人调用时它是零成本。
++    twist_module_pool)
+ # A proxy TU that declares a body template and launches it makes nvcc emit a
+ # per-TU static stub unless told otherwise (kernel/CMakeLists.txt carries the
+ # same flag for the same reason).
+diff --git a/kernel/CMakeLists.txt b/kernel/CMakeLists.txt
+index 196abb2..ecc4d3b 100644
+--- a/kernel/CMakeLists.txt
++++ b/kernel/CMakeLists.txt
+@@ -311,6 +311,10 @@ add_subdirectory("${TWIST_ROOT}/modules" "modules")
+ # kruntime 已冻结到 kernel-B；这里只挂 A 的 fiber。
+ add_subdirectory(fiber)
+ 
++# 宿主侧 seam 目录，只为一个 target 存在：kernel payload 的加载器
++# (twist_module_pool)。装载与"payload 在哪"是两件事，后者归 paths.h；前者在这里。
++add_subdirectory(twist)
++
+ # 单卡 C++ 核心与 C ABI 薄适配；framework 不反向读取 Unicore。
+ # 公共头只传中立契约，CUDA/fiber 与部署实例通过私有实现接线。
+ add_subdirectory("${TWIST_ROOT}/unicore" "unicore")
 diff --git a/kernel/test/CMakeLists.txt b/kernel/test/CMakeLists.txt
-index 9131d37..40ce6b6 100644
+index 9131d37..e13756c 100644
 --- a/kernel/test/CMakeLists.txt
 +++ b/kernel/test/CMakeLists.txt
-@@ -378,6 +378,28 @@ target_link_libraries(twist_naming_paths_rig PRIVATE twist_modules)
+@@ -378,6 +378,25 @@ target_link_libraries(twist_naming_paths_rig PRIVATE twist_modules)
  # of this gate moved to twist_dense_source_rig, below, because judging it here
  # would need a deployment header and break this target's "links nothing"
  # contract.
@@ -73,13 +117,10 @@ index 9131d37..40ce6b6 100644
 +# belongs to a rig on a box with a device; it is deliberately not faked here.
 +add_executable(twist_krt_module_plan_rig
 +    ${CMAKE_SOURCE_DIR}/test/krt_module_plan_rig.cpp
-+    ${CMAKE_SOURCE_DIR}/twist/krt_module_pool_plan.cpp
-+    ${CMAKE_SOURCE_DIR}/twist/krt_module_pool.cpp
++    # paths.cpp 由 rig 自己点：paths.h 是 utility，不是 loader 的一部分。两个 loader
++    # TU 走 archive —— 和部署走同一条接法，rig 才不会在"部署编不过"时仍然通过。
 +    ${TWIST_ROOT}/modules/utils/paths.cpp)
-+target_include_directories(twist_krt_module_plan_rig PRIVATE
-+    ${CMAKE_SOURCE_DIR}     # <twist/krt_module_pool.h>
-+    ${CMAKE_SOURCE_DIR}/../sdk/include)
-+target_link_libraries(twist_krt_module_plan_rig PRIVATE twist_modules CUDA::cudart)
++target_link_libraries(twist_krt_module_plan_rig PRIVATE twist_module_pool twist_modules)
 +add_test(NAME twist_krt_module_plan COMMAND twist_krt_module_plan_rig)
 +
  add_executable(twist_model_archs_rig
@@ -351,6 +392,40 @@ index 0000000..71e61a0
 +    std::printf("\nall plan checks passed\n");
 +    return 0;
 +}
+diff --git a/kernel/twist/CMakeLists.txt b/kernel/twist/CMakeLists.txt
+new file mode 100644
+index 0000000..bd10db7
+--- /dev/null
++++ b/kernel/twist/CMakeLists.txt
+@@ -0,0 +1,28 @@
++# kernel/twist: 宿主侧 seam 这块目录，只为 ONE target 存在 —— kernel payload 的
++# 加载器（krt_module_pool）。本目录其余内容（twist_module_abi.h 等）都是纯头，
++# 由需要它的地方自己 include。
++#
++# 为什么做成 archive 而不是"哪个部署要用就把两个 .cpp 列进自己的源清单"：
++# 加载器是与部署无关的（它只认识 bin/<role>/ops/*.ptx），而每个部署各自列源文件
++# 之后，"成员叫什么、放在哪"就会长出第二份口径 —— paths.h 好不容易收成一处。
++# 一个 archive，谁驱动 payload 谁链它。
++add_library(twist_module_pool STATIC
++    # plan：只读文件，不碰驱动。没有 GPU 的机器也能判它。
++    krt_module_pool_plan.cpp
++    # 驱动侧：驱动入口是运行时解析的，所以这个 TU 不链 libcuda。
++    krt_module_pool.cpp)
++
++# 消费者用 <twist/krt_module_pool.h>：CMAKE_SOURCE_DIR 就是 kernel/，所以链了
++# 这个 archive 的人不用再自己加 include 根（同 twist_fiber_host_lowering 的口径）。
++target_include_directories(twist_module_pool PUBLIC ${CMAKE_SOURCE_DIR})
++
++# <modules/utils/paths.h> / <modules/utils/sha256.h> 的根来自 twist_modules：让
++# 这个 target 只能因为"点了工具箱"而编译，而不是因为某处又手写了一条相对路径。
++target_link_libraries(twist_module_pool PRIVATE twist_modules)
++
++# cuda.h 只有 krt_module_pool.cpp 需要（驱动侧 TU）。头文件本身是 driver-free 的，
++# 所以这里必须是 PRIVATE：只做 plan 的调用方不该被拖进 CUDA 头。
++#
++# 注意这里 link 的是 cudart 而不是 cuda：驱动 API 是 dlopen/LoadLibrary 现取的，
++# stub 库一概不链 —— 没有驱动的机器也要能把这段编出来、并把缺的入口名字报出来。
++target_link_libraries(twist_module_pool PRIVATE CUDA::cudart)
 diff --git a/kernel/twist/krt_module_pool.cpp b/kernel/twist/krt_module_pool.cpp
 new file mode 100644
 index 0000000..f5a880c
