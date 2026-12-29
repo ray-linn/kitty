@@ -20,3 +20,18 @@ tree = twist 27a70e0 + 0001 + 0002 + 0003
 3) DSL 负向量（--selftest）
    6/6 ok = 闭包外 op 被拒 + 拒绝消息点名闭包 + 越界 plane 槽 +
              第三个 template + 跨族闭包不解析
+
+=== 0004 kernel payload 共享加载（基线 27a70e0）===
+git am 顺序：0001 0002 0003 0004 全部干净落补丁（/tmp/vfy 干净副本实测）
+plan 判据（本机无 GPU / 无 libcuda）：
+  twist_krt_module_plan_rig 22/22 通过
+  - 约定路径：<bin>/<role>/ops/<role>_ops.ptx、<bin>/_shared/ops/shared_ops.ptx
+  - 模式由文件事实决定：.extern → link_at_load；无 .extern → independent
+  - entry 集合对拍：缺一个 / 多一个都失败，两边列名字
+  - 缓存键：shared 内容变、arch 变都换键
+  - 负向量：.extern 无公共成员 / 成员缺失 / 非 PTX / 无 .entry 各自点名报错
+  - 运行时契约：acquire 失败带原因（本机输出 "cannot open the CUDA driver library
+    (libcuda.so.1 / libcuda.so)"），不许成功返回空 module
+驱动 TU 编译：g++ -std=c++20 -Wall -Wextra 零警告（不链 libcuda，运行时解析）
+未覆盖（需在有设备的机器上判）：cuLink*/cuModuleLoadData 的真实返回、同进程
+  role 复用同一 CUmodule 的引用计数、多卡 per-context 键。

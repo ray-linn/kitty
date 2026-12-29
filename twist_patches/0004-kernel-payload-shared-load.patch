@@ -1,0 +1,1279 @@
+From ef77a80db1c26d123e1a7a4139772d09931f4b86 Mon Sep 17 00:00:00 2001
+From: octo <octo@localhost>
+Date: Tue, 29 Dec 2026 08:17:11 +0800
+Subject: [PATCH] =?UTF-8?q?kernel/twist:=20payload=20=E5=85=B1=E4=BA=AB?=
+ =?UTF-8?q?=E5=8A=A0=E8=BD=BD=E2=80=94=E2=80=94=E4=BB=8E=20bin/=20?=
+ =?UTF-8?q?=E7=BA=A6=E5=AE=9A=E8=B7=AF=E5=BE=84=E6=89=BE=20PTX=20=E6=88=90?=
+ =?UTF-8?q?=E5=91=98=EF=BC=8C=E4=B8=80=E6=AC=A1=20link=20=E4=B8=80?=
+ =?UTF-8?q?=E4=BB=BD=20module?=
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+为什么改：公共 6 族是 STATIC（twist_sdk_global），被每个 role 静态链一份，同一份
+公共代码在进程里出现 N 次。改 PTX 之后公共成员与私有成员可在加载期合成一份
+module，公共代码只占一份。仓库里此前没有任何 loader 实现（cuLink*/cuModuleLoad*
+全树零命中），wavetable 的 .ptx 只有构建规则与注释里的宣称——本补丁把那句话变成
+能跑的代码。
+
+改了什么：
+- modules/utils/paths.h：bin/ 下 PTX 成员的约定名成为唯一出处
+  （<bin>/<role>/ops/<role>_ops.ptx、<bin>/_shared/ops/shared_ops.ptx）。ops/
+  单列子目录，是因为 .so 是 SASS 预编路径、.ptx 是 load-time link 路径，两条
+  路径并存期间谁都不覆盖谁。
+- kernel/twist/krt_module_pool_plan.cpp：plan 层，只读文件不碰驱动。模式由文件
+  里的事实决定——私有成员有没有 .extern → link_at_load / independent——而不是由
+  开关决定；开关会把"漏配"变成静默的重复装载。plan 到 load 之间文件被换掉用
+  sha256 对拍拦下。
+- kernel/twist/krt_module_pool.cpp：驱动侧。驱动 API 走 dlopen/LoadLibrary 运行时
+  解析，缺哪个入口就报哪个名字；module 按 (context, 成员 sha) 复用，公共 module
+  按 sha 引用计数而不是按 role。
+- kernel/test/krt_module_plan_rig.cpp：22 条判据，不需要 GPU、不需要驱动。
+
+判据（本机实测，无 GPU）：
+- plan：independent/link_at_load 两条模式、entry 集合对拍（缺一个/多一个都失败且
+  两边列名字）、缓存键随 shared 内容与 arch 变化；
+- 负向量：.extern 而无公共成员、成员缺失、非 PTX、无 .entry，各自报错且错误文本
+  点出原因；
+- 运行时契约：acquire 失败必须带原因（本机实测输出 "cannot open the CUDA driver
+  library (libcuda.so.1 / libcuda.so)"），且不许成功返回空 module；
+- 驱动 TU 编译通过（无 libcuda 也能编译，因为不链它）。
+---
+ kernel/test/CMakeLists.txt            |  22 ++
+ kernel/test/krt_module_plan_rig.cpp   | 260 +++++++++++++++
+ kernel/twist/krt_module_pool.cpp      | 451 ++++++++++++++++++++++++++
+ kernel/twist/krt_module_pool.h        | 137 ++++++++
+ kernel/twist/krt_module_pool_plan.cpp | 239 ++++++++++++++
+ modules/utils/paths.cpp               |  36 ++
+ modules/utils/paths.h                 |  20 ++
+ 7 files changed, 1165 insertions(+)
+ create mode 100644 kernel/test/krt_module_plan_rig.cpp
+ create mode 100644 kernel/twist/krt_module_pool.cpp
+ create mode 100644 kernel/twist/krt_module_pool.h
+ create mode 100644 kernel/twist/krt_module_pool_plan.cpp
+
+diff --git a/kernel/test/CMakeLists.txt b/kernel/test/CMakeLists.txt
+index 9131d37..40ce6b6 100644
+--- a/kernel/test/CMakeLists.txt
++++ b/kernel/test/CMakeLists.txt
+@@ -378,6 +378,28 @@ target_link_libraries(twist_naming_paths_rig PRIVATE twist_modules)
+ # of this gate moved to twist_dense_source_rig, below, because judging it here
+ # would need a deployment header and break this target's "links nothing"
+ # contract.
++# ── kernel payload 的共享加载：plan 层 ────────────────────────────────
++#
++# Judged WITHOUT a GPU and WITHOUT a driver: this rig only builds the payload
++# tree it needs (two .ptx members under bin/<role>/ops and bin/_shared/ops) and
++# checks the plan -- which member, which mode, which entries, which cache key.
++# The driver half (cuLinkCreate / cuModuleLoadData) is compiled here too, because
++# it is dlopen-based: no libcuda at link time, so "does it still compile" is a
++# fact this rig can establish on a machine that has no device.
++#
++# The runtime half of the judgement (does the driver actually accept the link)
++# belongs to a rig on a box with a device; it is deliberately not faked here.
++add_executable(twist_krt_module_plan_rig
++    ${CMAKE_SOURCE_DIR}/test/krt_module_plan_rig.cpp
++    ${CMAKE_SOURCE_DIR}/twist/krt_module_pool_plan.cpp
++    ${CMAKE_SOURCE_DIR}/twist/krt_module_pool.cpp
++    ${TWIST_ROOT}/modules/utils/paths.cpp)
++target_include_directories(twist_krt_module_plan_rig PRIVATE
++    ${CMAKE_SOURCE_DIR}     # <twist/krt_module_pool.h>
++    ${CMAKE_SOURCE_DIR}/../sdk/include)
++target_link_libraries(twist_krt_module_plan_rig PRIVATE twist_modules CUDA::cudart)
++add_test(NAME twist_krt_module_plan COMMAND twist_krt_module_plan_rig)
++
+ add_executable(twist_model_archs_rig
+     ${CMAKE_SOURCE_DIR}/test/twist_model_archs_rig.cpp)
+ target_link_libraries(twist_model_archs_rig PRIVATE twist_modules)
+diff --git a/kernel/test/krt_module_plan_rig.cpp b/kernel/test/krt_module_plan_rig.cpp
+new file mode 100644
+index 0000000..71e61a0
+--- /dev/null
++++ b/kernel/test/krt_module_plan_rig.cpp
+@@ -0,0 +1,260 @@
++// kernel/test/krt_module_plan_rig.cpp — plan 层的判据（不需要 GPU、不需要驱动）。
++//
++// 这里判的是"加载这件事的输入"，不是"驱动能不能吃下它"。两件事分开判，是因为
++// 前者在没有 GPU 的机器上也必须可复核（本机就是这种机器），而后者只能在有设备
++// 的机器上跑 —— 混在一起，会得到"本机跑不了所以没判"的假通过。
++//
++// 覆盖的事实：
++//   1. 约定路径：bin/<role>/ops/<role>_ops.ptx、bin/_shared/ops/shared_ops.ptx
++//   2. 模式由文件事实决定：有 .extern → link_at_load，没有 → independent
++//   3. 负向量：私有成员声明 .extern 而公共成员缺失 → 明确报错，不静默退化
++//   4. 负向量：非 PTX、无 .entry、成员缺失 → 各自报错
++//   5. entry 集合对拍：缺一个、多一个都失败，且两边的名字都列出来
++//   6. 缓存键随 shared 内容、arch 变化 —— 否则两份不同的 PTX 会共用一份 module
++#include <twist/krt_module_pool.h>
++
++#include <chrono>
++#include <cstdio>
++#include <cstdlib>
++#include <filesystem>
++#include <string>
++#include <vector>
++
++#include <modules/utils/paths.h>
++
++namespace fs = std::filesystem;
++using twist::kruntime::ModuleLinkMode;
++using twist::kruntime::RoleModulePlan;
++
++namespace {
++
++int g_failures = 0;
++
++void ok(const char* name) { std::printf("ok   %s\n", name); }
++
++void fail(const char* name, const std::string& why) {
++    std::printf("FAIL %s: %s\n", name, why.c_str());
++    ++g_failures;
++}
++
++void check(const char* name, bool cond, const std::string& why = "condition false") {
++    if (cond)
++        ok(name);
++    else
++        fail(name, why);
++}
++
++void write_text(const fs::path& path, const std::string& text) {
++    fs::create_directories(path.parent_path());
++    std::FILE* f = std::fopen(path.string().c_str(), "wb");
++    if (f == nullptr) {
++        std::printf("FAIL setup: cannot write %s\n", path.string().c_str());
++        ++g_failures;
++        return;
++    }
++    std::fwrite(text.data(), 1, text.size(), f);
++    std::fclose(f);
++}
++
++// 最小但结构正确的 PTX 文本：plan 只看 .version / .entry / .extern 三类行，
++// 但文本必须是"像 PTX"的，否则判据会退化成"随便什么字符串都行"。
++std::string ptx_with(std::vector<std::string> entries, bool with_extern) {
++    std::string text =
++        ".version 8.8\n.target sm_120\n.address_size 64\n\n";
++    if (with_extern)
++        text += ".extern .func (.param .b32 func_retval0) twist_op_dispatch(\n"
++                "    .param .b64 twist_op_dispatch_param_0\n)\n\n";
++    for (const auto& e : entries) {
++        text += ".visible .entry " + e + "(\n    .param .b64 p0\n)\n{\n    ret;\n}\n\n";
++    }
++    return text;
++}
++
++} // namespace
++
++int main() {
++    const fs::path root =
++        fs::temp_directory_path() /
++        ("krt_module_plan_rig_" +
++         std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
++
++    const fs::path shared_path = root / "_shared" / "ops" / "shared_ops.ptx";
++    const fs::path gqa_path = root / "gqa" / "ops" / "gqa_ops.ptx";
++    const fs::path wt_path = root / "wt" / "ops" / "wt_ops.ptx";
++    const fs::path broken_path = root / "broken" / "ops" / "broken_ops.ptx";
++    const fs::path empty_path = root / "empty" / "ops" / "empty_ops.ptx";
++
++    write_text(shared_path, ptx_with({"twist_sdk_linear_body", "twist_sdk_rmsnorm_body"}, false));
++    write_text(gqa_path, ptx_with({"gqa_prefill_attn", "gqa_decode_attn"}, false));
++    write_text(wt_path, ptx_with({"wt_walker_body"}, true));
++    write_text(broken_path, "this is not ptx at all\n");
++    write_text(empty_path, ".version 8.8\n.target sm_120\n.address_size 64\n");
++
++    std::string err;
++
++    // 1. 约定路径（paths.h 是唯一出处，rig 只判它的形状）
++    {
++        fs::path p;
++        twist::utils::ExePathStatus why = twist::utils::ExePathStatus::Ok;
++        const bool ok_path = twist::utils::kernel_role_ptx("gqa", p, why);
++        const std::string tail = ok_path ? p.string() : std::string();
++        check("paths: <bin>/<role>/ops/<role>_ops.ptx",
++              ok_path && tail.find("bin/gqa/ops/gqa_ops.ptx") != std::string::npos,
++              tail);
++
++        fs::path sp;
++        const bool ok_shared = twist::utils::kernel_shared_ptx(sp, why);
++        check("paths: <bin>/_shared/ops/shared_ops.ptx",
++              ok_shared && sp.string().find("bin/_shared/ops/shared_ops.ptx") != std::string::npos,
++              sp.string());
++    }
++
++    // 2. 自给自足的私有成员 → independent
++    {
++        RoleModulePlan plan;
++        const bool got = twist::kruntime::plan_role_module(root, "gqa", "sm_120", plan, err);
++        check("plan: independent member plans", got, err);
++        check("plan: independent mode", plan.mode == ModuleLinkMode::kIndependent,
++              twist::kruntime::module_link_mode_name(plan.mode));
++        check("plan: entries parsed (2)", plan.role_ops.entries.size() == 2,
++              std::to_string(plan.role_ops.entries.size()));
++        check("plan: shared member present", plan.shared_pool.present);
++        check("plan: sha is 64 hex", plan.role_ops.sha256.size() == 64);
++        check("plan: describe is stable",
++              twist::kruntime::describe_plan(plan).find("mode=independent") != std::string::npos,
++              twist::kruntime::describe_plan(plan));
++    }
++
++    // 3. 声明 .extern → link_at_load，且共享成员被要求存在
++    {
++        RoleModulePlan plan;
++        const bool got = twist::kruntime::plan_role_module(root, "wt", "sm_120", plan, err);
++        check("plan: extern member plans", got, err);
++        check("plan: extern mode is link_at_load", plan.mode == ModuleLinkMode::kLinkAtLoad,
++              twist::kruntime::module_link_mode_name(plan.mode));
++    }
++
++    // 4. 负向量：.extern 而无公共成员 —— 必须报错，不许退化
++    {
++        // Role member present, shared member absent: the tree has to be built
++        // explicitly, because "missing role member" is the other case (below).
++        const fs::path noshared_role =
++            root / "noshared" / "wt" / "ops" / "wt_ops.ptx";
++        write_text(noshared_role, ptx_with({"wt_walker_body"}, true));
++
++        RoleModulePlan plan;
++        const bool got =
++            twist::kruntime::plan_role_module(root / "noshared", "wt", "sm_120", plan, err);
++        check("plan: extern without shared member fails", !got);
++        check("plan: that error names the cause",
++              err.find(".extern") != std::string::npos &&
++                  err.find("shared member is missing") != std::string::npos,
++              err);
++    }
++
++    // 5. 负向量：成员缺失 / 不是 PTX / 没有 .entry
++    {
++        RoleModulePlan plan;
++        check("plan: missing role member fails",
++              !twist::kruntime::plan_role_module(root, "nosuch", "sm_120", plan, err) &&
++                  err.find("missing role member") != std::string::npos,
++              err);
++
++        RoleModulePlan p2;
++        check("plan: non-PTX fails",
++              !twist::kruntime::plan_role_module(root, "broken", "sm_120", p2, err) &&
++                  err.find("is not PTX") != std::string::npos,
++              err);
++
++        RoleModulePlan p3;
++        check("plan: no .entry fails",
++              !twist::kruntime::plan_role_module(root, "empty", "sm_120", p3, err) &&
++                  err.find("declares no .entry") != std::string::npos,
++              err);
++    }
++
++    // 6. entry 集合对拍：相等通过；缺一个、多一个都失败且两边列名字
++    {
++        RoleModulePlan plan;
++        err.clear();
++        if (!twist::kruntime::plan_role_module(root, "gqa", "sm_120", plan, err)) {
++            fail("entries: plan for gqa", err);
++        } else {
++            check("entries: exact set passes",
++                  twist::kruntime::verify_module_entries(
++                      plan, {"gqa_decode_attn", "gqa_prefill_attn"}, err),
++                  err);
++
++            // "extra" = the module ships an entry the caller does not know about
++            // (dead kernel, or a closure that forgot to declare it).
++            std::string e1;
++            const bool extra_in_module = twist::kruntime::verify_module_entries(
++                plan, {"gqa_prefill_attn"}, e1);
++            check("entries: entry the closure omits fails", !extra_in_module &&
++                  e1.find("extra:") != std::string::npos &&
++                  e1.find("gqa_decode_attn") != std::string::npos, e1);
++
++            // "missing" = the caller expects an entry the module does not ship.
++            std::string e2;
++            const bool missing_in_module = twist::kruntime::verify_module_entries(
++                plan, {"gqa_prefill_attn", "gqa_decode_attn", "never_shipped"}, e2);
++            check("entries: entry the module omits fails", !missing_in_module &&
++                  e2.find("missing:") != std::string::npos &&
++                  e2.find("never_shipped") != std::string::npos, e2);
++        }
++    }
++
++    // 7. 缓存键：shared 内容变、arch 变都必须换键
++    {
++        RoleModulePlan base;
++        twist::kruntime::plan_role_module(root, "gqa", "sm_120", base, err);
++
++        RoleModulePlan other_arch;
++        twist::kruntime::plan_role_module(root, "gqa", "sm_121", other_arch, err);
++        check("cache: arch changes the key", base.cache_key != other_arch.cache_key);
++
++        const fs::path alt = root / "altshared" / "_shared" / "ops" / "shared_ops.ptx";
++        write_text(alt, ptx_with({"twist_sdk_linear_body"}, false));
++        const fs::path alt_role = root / "altshared" / "gqa" / "ops" / "gqa_ops.ptx";
++        write_text(alt_role, ptx_with({"gqa_prefill_attn", "gqa_decode_attn"}, false));
++
++        RoleModulePlan alt_plan;
++        twist::kruntime::plan_role_module(root / "altshared", "gqa", "sm_120", alt_plan, err);
++        check("cache: shared content changes the key",
++              base.cache_key != alt_plan.cache_key);
++    }
++
++    // 8. 运行时契约：acquire 失败必须带原因，且不许"返回成功但 module 为空"。
++    //    这台机器没有驱动 → 报库名；有驱动但没 init → 报 context。两种都算通过，
++    //    因为判的是"失败有话说"，不是"必须失败"（有设备的机器上它会真的成功）。
++    {
++        auto& pool = twist::kruntime::ModulePool::process_wide();
++        void* module = reinterpret_cast<void*>(1);   // poison: must be cleared
++        err.clear();
++        const bool got = pool.acquire("gqa", &module, err);
++        if (got) {
++            check("pool: acquire returned a module", module != nullptr);
++            std::string rel_err;
++            check("pool: release after acquire", pool.release("gqa", rel_err), rel_err);
++        } else {
++            check("pool: acquire failure names a cause",
++                  !err.empty() && module == nullptr, err);
++            std::printf("     (acquire said: %s)\n", err.c_str());
++        }
++        void* fn = nullptr;
++        std::string e_null;
++        check("pool: acquire rejects a null out pointer",
++              !pool.acquire("gqa", nullptr, e_null) && e_null.find("out_module") != std::string::npos,
++              e_null);
++        (void)fn;
++    }
++
++    fs::remove_all(root);
++
++    if (g_failures != 0) {
++        std::printf("\n%d FAILED\n", g_failures);
++        return 1;
++    }
++    std::printf("\nall plan checks passed\n");
++    return 0;
++}
+diff --git a/kernel/twist/krt_module_pool.cpp b/kernel/twist/krt_module_pool.cpp
+new file mode 100644
+index 0000000..f5a880c
+--- /dev/null
++++ b/kernel/twist/krt_module_pool.cpp
+@@ -0,0 +1,451 @@
++// kernel/twist/krt_module_pool.cpp — 驱动侧：一次 link、一份 module。
++//
++// 三个不在这份实现里"顺手做掉"的事，写给下一个改它的人：
++//
++//   1. 驱动 API 是运行时解析的（nvcuda.dll / libcuda.so.1），不是链接进来的。
++//      本树要在没有驱动 stub 的机器上构建，也要在没装驱动的机器上把缺的入口
++//      名字报出来。缺一个就是 acquire 失败 + 那个符号的名字，不是编译期消失。
++//   2. module 是 per-CUcontext 的。键里必须含 ctx，否则第二张卡会拿到别卡的
++//      handle —— 这类错很安静，只在第一次 launch 炸。
++//   3. plan 到 load 之间文件被换掉，用 sha256 对拍拦下，不做"我猜它是同一份"。
++#include <twist/krt_module_pool.h>
++
++#include <cstdio>
++#include <cstring>
++#include <map>
++#include <mutex>
++#include <string>
++#include <utility>
++#include <vector>
++
++#include <cuda.h>
++
++#include <modules/utils/paths.h>
++#include <modules/utils/sha256.h>
++
++#if defined(_WIN32)
++#  include <windows.h>
++#else
++#  include <dlfcn.h>
++#endif
++
++namespace twist::kruntime {
++namespace {
++
++#if defined(_WIN32)
++using LibHandle = HMODULE;
++LibHandle lib_open(const char* name) { return ::LoadLibraryA(name); }
++void* lib_sym(LibHandle h, const char* name) {
++    return reinterpret_cast<void*>(::GetProcAddress(h, name));
++}
++#else
++using LibHandle = void*;
++LibHandle lib_open(const char* name) { return ::dlopen(name, RTLD_NOW | RTLD_LOCAL); }
++void* lib_sym(LibHandle h, const char* name) { return ::dlsym(h, name); }
++#endif
++
++std::string hex_of_pointer(const void* p) {
++    char buf[32];
++    std::snprintf(buf, sizeof(buf), "%llx",
++                  static_cast<unsigned long long>(reinterpret_cast<std::uintptr_t>(p)));
++    return std::string(buf);
++}
++
++// ── 驱动入口 ────────────────────────────────────────────────────────────
++
++struct DriverApi {
++    bool ready = false;
++    std::string why;   // 缺哪个符号，或哪个名字的库没打开
++
++    CUresult (*ctx_get_current)(CUcontext*) = nullptr;
++    CUresult (*ctx_get_device)(CUdevice*) = nullptr;
++    CUresult (*device_get_attribute)(int*, CUdevice_attribute, CUdevice) = nullptr;
++    CUresult (*module_load_data)(CUmodule*, const void*) = nullptr;
++    CUresult (*module_unload)(CUmodule) = nullptr;
++    CUresult (*module_get_function)(CUfunction*, CUmodule, const char*) = nullptr;
++    CUresult (*link_create)(CUlinkState*, const CUjit_option*, void**, unsigned int) = nullptr;
++    CUresult (*link_add_data)(CUlinkState, const CUjit_option*, void**, unsigned int,
++                              CUjitInputType, const void*, std::size_t, const char*) = nullptr;
++    CUresult (*link_complete)(CUlinkState, void**, std::size_t*) = nullptr;
++    CUresult (*link_destroy)(CUlinkState) = nullptr;
++};
++
++struct ApiSlot {
++    const char* name;
++    const char* fallback;   // v1/v2 两代名字都试，先试 fallback
++    void** target;
++};
++
++// libcuda 的 v1/v2 分代：12.x 头把 cuLinkCreate 宏到 _v2，但老驱动只有 v1 名。
++// 两个名字都试，是因为"驱动版本"与"头版本"不必一致这件事本来就会发生。
++bool resolve_api(DriverApi& api) {
++    static const char* kCandidates[] = {
++#if defined(_WIN32)
++        "nvcuda.dll",
++#else
++        "libcuda.so.1", "libcuda.so",
++#endif
++    };
++    LibHandle lib = nullptr;
++    for (const char* name : kCandidates) {
++        lib = lib_open(name);
++        if (lib != nullptr)
++            break;
++    }
++    if (lib == nullptr) {
++        std::string tried;
++        for (const char* name : kCandidates)
++            tried += (tried.empty() ? "" : " / ") + std::string(name);
++        api.why = "cannot open the CUDA driver library (" + tried +
++                  ") -- the driver API is unavailable on this machine";
++        return false;
++    }
++
++    ApiSlot slots[] = {
++        {"cuCtxGetCurrent", nullptr, reinterpret_cast<void**>(&api.ctx_get_current)},
++        {"cuCtxGetDevice", nullptr, reinterpret_cast<void**>(&api.ctx_get_device)},
++        {"cuDeviceGetAttribute", nullptr, reinterpret_cast<void**>(&api.device_get_attribute)},
++        {"cuModuleLoadData", nullptr, reinterpret_cast<void**>(&api.module_load_data)},
++        {"cuModuleUnload", nullptr, reinterpret_cast<void**>(&api.module_unload)},
++        {"cuModuleGetFunction", nullptr, reinterpret_cast<void**>(&api.module_get_function)},
++        {"cuLinkCreate", "cuLinkCreate_v2", reinterpret_cast<void**>(&api.link_create)},
++        {"cuLinkAddData", "cuLinkAddData_v2", reinterpret_cast<void**>(&api.link_add_data)},
++        {"cuLinkComplete", nullptr, reinterpret_cast<void**>(&api.link_complete)},
++        {"cuLinkDestroy", nullptr, reinterpret_cast<void**>(&api.link_destroy)},
++    };
++    for (const ApiSlot& slot : slots) {
++        void* fn = lib_sym(lib, slot.name);
++        if (fn == nullptr && slot.fallback != nullptr)
++            fn = lib_sym(lib, slot.fallback);
++        if (fn == nullptr) {
++            api.why = std::string("CUDA driver is missing entry point '") + slot.name +
++                      (slot.fallback ? (std::string("' / '") + slot.fallback + "'") : std::string("'"));
++            return false;
++        }
++        *slot.target = fn;
++    }
++    api.ready = true;
++    return true;
++}
++
++std::string driver_text(CUresult r) {
++    char buf[64];
++    std::snprintf(buf, sizeof(buf), "CUresult %d", static_cast<int>(r));
++    return std::string(buf);
++}
++
++bool read_file_text(const std::string& path, std::string& out, std::string& err) {
++    std::FILE* f = std::fopen(path.c_str(), "rb");
++    if (f == nullptr) {
++        err = "cannot open " + path;
++        return false;
++    }
++    std::string text;
++    char buf[65536];
++    std::size_t n = 0;
++    while ((n = std::fread(buf, 1, sizeof(buf), f)) > 0)
++        text.append(buf, n);
++    const bool failed = std::ferror(f) != 0;
++    std::fclose(f);
++    if (failed) {
++        err = "read error in " + path;
++        return false;
++    }
++    out = std::move(text);
++    return true;
++}
++
++std::string sha256_of(const std::string& text) {
++    utils::Sha256 h;
++    h.update(text.data(), text.size());
++    return utils::sha256_hex(h.finish());
++}
++
++} // namespace
++
++// ── 池 ──────────────────────────────────────────────────────────────────
++
++struct ModulePool::Impl {
++    std::mutex mu;
++    DriverApi api;
++    bool api_attempted = false;
++
++    struct Slot {
++        CUmodule module = nullptr;
++        int refs = 0;
++    };
++    // ctx|role -> module
++    std::map<std::string, Slot> role_modules;
++    // ctx|shared_sha -> module（kIndependent 才有；kLinkAtLoad 时公共成员并进 role module）
++    std::map<std::string, Slot> shared_modules;
++    // ctx|role -> arch tag，release 时用来找它
++    std::map<std::string, std::string> arch_of;
++
++    ModulePoolStats stats;
++};
++
++ModulePool& ModulePool::process_wide() {
++    // Intentionally immortal: modules outlive main()'s local destructors in some
++    // hosts, and unloading a module whose function pointers are still live is the
++    // one failure mode worth a leak.
++    static ModulePool* pool = new ModulePool();
++    return *pool;
++}
++
++ModulePool::ModulePool() : impl_(new Impl()) {}
++
++ModulePool::~ModulePool() {
++    for (auto& kv : impl_->role_modules) {
++        if (kv.second.module != nullptr)
++            impl_->api.module_unload(kv.second.module);
++    }
++    for (auto& kv : impl_->shared_modules) {
++        if (kv.second.module != nullptr)
++            impl_->api.module_unload(kv.second.module);
++    }
++}
++
++ModulePoolStats ModulePool::stats() const {
++    std::lock_guard<std::mutex> lock(impl_->mu);
++    return impl_->stats;
++}
++
++bool ModulePool::acquire(std::string_view role, void** out_module, std::string& err) {
++    if (out_module == nullptr) {
++        err = "acquire: out_module is null";
++        return false;
++    }
++    *out_module = nullptr;
++    std::lock_guard<std::mutex> lock(impl_->mu);
++    Impl& d = *impl_;
++
++    if (!d.api_attempted) {
++        d.api_attempted = true;
++        if (!resolve_api(d.api))
++            d.stats.last_error = d.api.why;
++    }
++    if (!d.api.ready) {
++        err = d.api.why.empty() ? "CUDA driver API unavailable" : d.api.why;
++        return false;
++    }
++
++    CUcontext ctx = nullptr;
++    if (d.api.ctx_get_current(&ctx) != CUDA_SUCCESS || ctx == nullptr) {
++        err = "acquire: no current CUcontext -- initialise the runtime (and the "
++              "device) before acquiring a module";
++        return false;
++    }
++    CUdevice device = 0;
++    if (d.api.ctx_get_device(&device) != CUDA_SUCCESS) {
++        err = "acquire: cuCtxGetDevice failed";
++        return false;
++    }
++    int major = 0, minor = 0;
++    if (d.api.device_get_attribute(&major, CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MAJOR, device) != CUDA_SUCCESS ||
++        d.api.device_get_attribute(&minor, CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MINOR, device) != CUDA_SUCCESS) {
++        err = "acquire: cannot read the compute capability of the current device";
++        return false;
++    }
++    const std::string arch_tag = "sm_" + std::to_string(major) + std::to_string(minor);
++
++    const std::string ctx_tag = hex_of_pointer(ctx);
++    const std::string role_key = ctx_tag + "|" + std::string(role);
++
++    auto existing = d.role_modules.find(role_key);
++    if (existing != d.role_modules.end()) {
++        existing->second.refs += 1;
++        d.stats.acquires += 1;
++        d.stats.cache_hits += 1;
++        *out_module = existing->second.module;
++        return true;
++    }
++
++    std::filesystem::path bin_dir;
++    utils::ExePathStatus why = utils::ExePathStatus::Ok;
++    if (!utils::kernel_bin_dir(bin_dir, why)) {
++        err = std::string("acquire: cannot locate bin/ (") +
++              utils::exe_path_status_name(why) + ")";
++        return false;
++    }
++
++    RoleModulePlan plan;
++    if (!plan_role_module(bin_dir, role, arch_tag, plan, err))
++        return false;
++
++    // Re-read + sha check: the plan and the load must be about the same bytes.
++    std::string role_text;
++    if (!read_file_text(plan.role_ops.path, role_text, err))
++        return false;
++    if (sha256_of(role_text) != plan.role_ops.sha256) {
++        err = "acquire: " + plan.role_ops.path + " changed between plan and load";
++        return false;
++    }
++
++    CUmodule module = nullptr;
++    if (plan.mode == ModuleLinkMode::kLinkAtLoad) {
++        std::string shared_text;
++        if (!read_file_text(plan.shared_pool.path, shared_text, err))
++            return false;
++        if (sha256_of(shared_text) != plan.shared_pool.sha256) {
++            err = "acquire: " + plan.shared_pool.path + " changed between plan and load";
++            return false;
++        }
++
++        CUlinkState state = nullptr;
++        CUjit_option opts[1] = {CU_JIT_TARGET};
++        void* vals[1] = {reinterpret_cast<void*>(static_cast<std::uintptr_t>(major * 10 + minor))};
++        if (d.api.link_create(&state, opts, vals, 1) != CUDA_SUCCESS) {
++            err = "acquire: cuLinkCreate failed";
++            return false;
++        }
++        d.stats.link_calls += 1;
++        CUresult r = d.api.link_add_data(state, nullptr, nullptr, 0u, CU_JIT_INPUT_PTX,
++                                         shared_text.data(), shared_text.size(),
++                                         plan.shared_pool.path.c_str());
++        if (r != CUDA_SUCCESS) {
++            d.api.link_destroy(state);
++            err = "acquire: cuLinkAddData(shared) failed: " + driver_text(r);
++            return false;
++        }
++        r = d.api.link_add_data(state, nullptr, nullptr, 0u, CU_JIT_INPUT_PTX,
++                                role_text.data(), role_text.size(),
++                                plan.role_ops.path.c_str());
++        if (r != CUDA_SUCCESS) {
++            d.api.link_destroy(state);
++            err = "acquire: cuLinkAddData(role) failed: " + driver_text(r) +
++                  " -- check for a duplicate definition of the fixed dispatch symbol";
++            return false;
++        }
++        void* image = nullptr;
++        std::size_t image_size = 0;
++        r = d.api.link_complete(state, &image, &image_size);
++        if (r != CUDA_SUCCESS) {
++            d.api.link_destroy(state);
++            err = "acquire: cuLinkComplete failed: " + driver_text(r);
++            return false;
++        }
++        r = d.api.module_load_data(&module, image);
++        d.api.link_destroy(state);
++        if (r != CUDA_SUCCESS) {
++            err = "acquire: cuModuleLoadData(linked image) failed: " + driver_text(r);
++            return false;
++        }
++        d.stats.loads += 1;
++    } else {
++        if (plan.shared_pool.present) {
++            const std::string shared_key = ctx_tag + "|" + plan.shared_pool.sha256;
++            auto shared = d.shared_modules.find(shared_key);
++            if (shared == d.shared_modules.end()) {
++                std::string shared_text;
++                if (!read_file_text(plan.shared_pool.path, shared_text, err))
++                    return false;
++                CUmodule shared_module = nullptr;
++                const CUresult r = d.api.module_load_data(&shared_module, shared_text.data());
++                if (r != CUDA_SUCCESS) {
++                    err = "acquire: cuModuleLoadData(shared) failed: " + driver_text(r);
++                    return false;
++                }
++                d.stats.loads += 1;
++                shared = d.shared_modules.emplace(shared_key, Impl::Slot{shared_module, 0}).first;
++            }
++            shared->second.refs += 1;
++        }
++        const CUresult r = d.api.module_load_data(&module, role_text.data());
++        if (r != CUDA_SUCCESS) {
++            err = "acquire: cuModuleLoadData(role) failed: " + driver_text(r);
++            return false;
++        }
++        d.stats.loads += 1;
++    }
++
++    Impl::Slot slot;
++    slot.module = module;
++    slot.refs = 1;
++    d.role_modules.emplace(role_key, slot);
++    d.arch_of[role_key] = arch_tag;
++    d.stats.acquires += 1;
++    *out_module = module;
++    return true;
++}
++
++bool ModulePool::release(std::string_view role, std::string& err) {
++    std::lock_guard<std::mutex> lock(impl_->mu);
++    Impl& d = *impl_;
++    if (!d.api.ready) {
++        err = "release: CUDA driver API unavailable";
++        return false;
++    }
++    CUcontext ctx = nullptr;
++    if (d.api.ctx_get_current(&ctx) != CUDA_SUCCESS || ctx == nullptr) {
++        err = "release: no current CUcontext";
++        return false;
++    }
++    const std::string role_key = hex_of_pointer(ctx) + "|" + std::string(role);
++    auto it = d.role_modules.find(role_key);
++    if (it == d.role_modules.end()) {
++        err = "release: role '" + std::string(role) + "' is not acquired on this context";
++        return false;
++    }
++    if (--it->second.refs > 0)
++        return true;
++
++    d.api.module_unload(it->second.module);
++    d.stats.unloads += 1;
++    d.role_modules.erase(it);
++
++    // The shared module is refcounted by sha, not by role: two roles on the same
++    // context with the same shared member must share exactly one CUmodule.
++    const std::string ctx_tag = hex_of_pointer(ctx);
++    for (auto s = d.shared_modules.begin(); s != d.shared_modules.end();) {
++        if (s->first.compare(0, ctx_tag.size() + 1, ctx_tag + "|") == 0) {
++            if (s->second.refs > 0)
++                --s->second.refs;
++            if (s->second.refs == 0) {
++                d.api.module_unload(s->second.module);
++                d.stats.unloads += 1;
++                s = d.shared_modules.erase(s);
++                continue;
++            }
++        }
++        ++s;
++    }
++    return true;
++}
++
++bool ModulePool::entry(std::string_view role, std::string_view name, void** out_fn,
++                       std::string& err) {
++    if (out_fn == nullptr) {
++        err = "entry: out_fn is null";
++        return false;
++    }
++    *out_fn = nullptr;
++    std::lock_guard<std::mutex> lock(impl_->mu);
++    Impl& d = *impl_;
++    if (!d.api.ready) {
++        err = d.api.why.empty() ? "entry: CUDA driver API unavailable" : d.api.why;
++        return false;
++    }
++    CUcontext ctx = nullptr;
++    if (d.api.ctx_get_current(&ctx) != CUDA_SUCCESS || ctx == nullptr) {
++        err = "entry: no current CUcontext";
++        return false;
++    }
++    auto it = d.role_modules.find(hex_of_pointer(ctx) + "|" + std::string(role));
++    if (it == d.role_modules.end()) {
++        err = "entry: role '" + std::string(role) + "' is not acquired on this context";
++        return false;
++    }
++    CUfunction fn = nullptr;
++    const std::string name_owned(name);
++    const CUresult r = d.api.module_get_function(&fn, it->second.module, name_owned.c_str());
++    if (r != CUDA_SUCCESS) {
++        err = "entry: '" + name_owned + "' not found in role '" + std::string(role) +
++              "' (" + driver_text(r) + ") -- PTX entry names are mangled unless the "
++              "kernel is declared extern \"C\"; verify with verify_module_entries";
++        return false;
++    }
++    *out_fn = reinterpret_cast<void*>(fn);
++    return true;
++}
++
++} // namespace twist::kruntime
+diff --git a/kernel/twist/krt_module_pool.h b/kernel/twist/krt_module_pool.h
+new file mode 100644
+index 0000000..5dae271
+--- /dev/null
++++ b/kernel/twist/krt_module_pool.h
+@@ -0,0 +1,137 @@
++// kernel/twist/krt_module_pool.h — 内核 payload 的共享加载：从 bin/ 约定路径找到
++// PTX 成员，一次 link，一份 module。
++//
++// ── 这个头解决什么 ────────────────────────────────────────────────────
++//
++// 今天每个 role 的 .so 里各带一份 SASS fatbin：公共 6 族是 STATIC
++// (kernel/CMakeLists.txt 的 twist_sdk_global)，被每个 role 静态链一份，于是同一份
++// 公共代码在进程里出现 N 次。改成 PTX 之后，公共成员与私有成员可以在**加载期**
++// 合成一份 module（CUDA 的 device link），公共代码只占一份。
++//
++// 这是两条完全不同的路径，不能混：
++//
++//   kIndependent   私有 PTX 自给自足（不引用外部 device 符号）。公共成员自己成
++//                  一个 module，按 (context, sha) 缓存一次；私有成员各成一个。
++//                  省的是"同一份公共代码重复 N 份"。
++//   kLinkAtLoad    私有 PTX 声明了未解析的 device 符号（.extern .func，典型是
++//                  wavetable 的 twist_op_dispatch），**必须**和公共成员同一次
++//                  cuLink，否则 cuModuleLoad 直接失败。代价是每个 role 一份
++//                  module，公共代码随之复制。
++//
++// 走哪条不由开关决定，由**文件里的事实**决定（见 plan_role_module）：私有成员
++// 有没有 .extern .func。开关会让"漏配"变成静默的重复装载。
++//
++// ── 为什么驱动 API 走运行时解析 ─────────────────────────────────────────
++//
++// 不链 cuda.lib / libcuda.so：这棵树要在没有驱动 stub 的机器上也能构建，也要在
++// 没装驱动的机器上把"为什么加载不了"说清楚。所以驱动十来个入口是 dlopen /
++// LoadLibrary 现取的，缺哪个就报哪个名字（同 dfly 的能力缺失口径：运行时暴露，
++// 不编译期消失）。
++//
++// ── 谁读这个头 ─────────────────────────────────────────────────────────
++//
++// 不是 station。<modules/utils/paths.h> 本身禁止 station 读（wt_seam_gates.ps1
++// 规则 1(c)），而本头靠 paths.h 定位 bin/。读者是最外层入口（部署的 B 侧驱动）
++// 或它注入的那个 loader。
++#pragma once
++
++#include <cstdint>
++#include <filesystem>
++#include <map>
++#include <memory>
++#include <string>
++#include <string_view>
++#include <vector>
++
++namespace twist::kruntime {
++
++// ── plan：纯 host，无驱动调用，可在任何机器上跑 ────────────────────────
++
++enum class ModuleLinkMode : std::uint8_t {
++    kIndependent = 0,  // 私有成员自给自足：公共 module 缓存一次，私有各一个
++    kLinkAtLoad = 1,   // 私有成员有未解析 device 符号：必须与公共成员同一次 link
++};
++
++const char* module_link_mode_name(ModuleLinkMode m) noexcept;
++
++struct ModuleMember {
++    bool present = false;                    // 文件存在且可读
++    std::string path;                        // 来自 payload_root 的完整路径
++    std::string sha256;                      // .ptx 文本的 sha256（缓存键的一半）
++    std::vector<std::string> entries;        // 文件里 .entry 的名字，排序去重
++    bool declares_extern = false;            // 有 .extern .func → 需要 link
++};
++
++struct RoleModulePlan {
++    std::string role;
++    ModuleMember shared_pool;   // bin/_shared/ops/shared_ops.ptx（可缺）
++    ModuleMember role_ops;      // bin/<role>/ops/<role>_ops.ptx（必需）
++    ModuleLinkMode mode = ModuleLinkMode::kIndependent;
++    std::string cache_key;      // shared.sha | role.sha | arch | v1
++};
++
++// Reads both members under `payload_root` and decides the mode from the facts in
++// the file. `arch_tag` is the virtual arch the JIT will target ("sm_120",
++// "compute_120"); it joins the cache key because the same PTX yields different
++// code per arch. Fails (err non-empty) when the role member is missing, is not
++// PTX (no .entry), or when the role member needs a link but the shared member is
++// absent — the last one is the silent case that otherwise shows up as a driver
++// error at launch time.
++bool plan_role_module(const std::filesystem::path& payload_root,
++                      std::string_view role,
++                      std::string_view arch_tag,
++                      RoleModulePlan& out,
++                      std::string& err);
++
++// Set equality between what the module offers and what the caller expects.
++// Missing and extra entries both fail, with both lists named: an extra .entry is
++// dead code the closure does not know about, and that is how a family ends up
++// shipping a kernel nobody launches.
++bool verify_module_entries(const RoleModulePlan& plan,
++                           const std::vector<std::string>& expected,
++                           std::string& err);
++
++// Text of a plan, for rigs and for the loader's own log line. Stable format.
++std::string describe_plan(const RoleModulePlan& plan);
++
++// ── pool：一次 link、一份 module、按 context 与 sha 复用 ────────────────
++
++struct ModulePoolStats {
++    std::uint32_t acquires = 0;
++    std::uint32_t loads = 0;       // cuModuleLoadData 次数（含公共 module）
++    std::uint32_t link_calls = 0;  // cuLinkCreate 次数
++    std::uint32_t cache_hits = 0;  // 命中已有 (context, key) 的次数
++    std::uint32_t unloads = 0;
++    std::string   last_error;
++};
++
++class ModulePool {
++public:
++    // One pool per process: sharing is only real inside a process, and the
++    // module handle is per-CUcontext, so the pool keys on both.
++    static ModulePool& process_wide();
++
++    ModulePool();
++    ~ModulePool();
++    ModulePool(const ModulePool&) = delete;
++    ModulePool& operator=(const ModulePool&) = delete;
++
++    // Resolves role's plan from the conventional bin/ paths (paths.h), loads or
++    // links it for the CURRENT context, and returns the module handle. The
++    // caller must have a current CUcontext (runtime init done); no context is an
++    // explicit error, not a crash.
++    bool acquire(std::string_view role, void** out_module, std::string& err);
++    bool release(std::string_view role, std::string& err);
++
++    // Resolves an entry by name in an already-acquired module.
++    bool entry(std::string_view role, std::string_view name, void** out_fn,
++               std::string& err);
++
++    ModulePoolStats stats() const;
++
++private:
++    struct Impl;
++    std::unique_ptr<Impl> impl_;
++};
++
++} // namespace twist::kruntime
+diff --git a/kernel/twist/krt_module_pool_plan.cpp b/kernel/twist/krt_module_pool_plan.cpp
+new file mode 100644
+index 0000000..7bdbde9
+--- /dev/null
++++ b/kernel/twist/krt_module_pool_plan.cpp
+@@ -0,0 +1,239 @@
++// kernel/twist/krt_module_pool_plan.cpp — plan 层：只读文件，不碰驱动。
++//
++// 把「加载这件事的输入是什么」与「怎么让驱动去做」拆成两个 TU，是为了让前者
++// 在任何机器上都能被判据覆盖（没有 GPU、没有 nvidia 驱动的 CI 也能跑），并且
++// 让 mode 由文件里的事实决定而不是由调用方传进来：漏配 .extern .func 的私有成员
++// 会静默退化成"公共代码又复制了一份"，那种错误不会崩，只会悄悄多占显存。
++#include <twist/krt_module_pool.h>
++
++#include <algorithm>
++#include <cctype>
++#include <string>
++#include <utility>
++
++#include <modules/utils/sha256.h>
++
++namespace twist::kruntime {
++namespace {
++
++std::string trim_left(const std::string& line) {
++    std::size_t i = 0;
++    while (i < line.size() && (line[i] == ' ' || line[i] == '\t'))
++        ++i;
++    return line.substr(i);
++}
++
++bool starts_with(const std::string& text, std::string_view prefix) {
++    return text.size() >= prefix.size() &&
++           text.compare(0, prefix.size(), prefix) == 0;
++}
++
++// Name after a directive word, up to '(' or whitespace. PTX entries may carry a
++// parameter list on the same line, so '(' terminates the name.
++std::string name_after(const std::string& text, std::size_t at) {
++    std::size_t i = at;
++    while (i < text.size() && (text[i] == ' ' || text[i] == '\t'))
++        ++i;
++    std::size_t begin = i;
++    while (i < text.size() && text[i] != '(' && text[i] != ' ' && text[i] != '\t' &&
++           text[i] != '{')
++        ++i;
++    return text.substr(begin, i - begin);
++}
++
++struct PtxFacts {
++    bool version_seen = false;
++    bool declares_extern = false;
++    std::vector<std::string> entries;
++};
++
++PtxFacts scan_ptx(const std::string& text) {
++    PtxFacts facts;
++    std::size_t start = 0;
++    while (start <= text.size()) {
++        std::size_t end = text.find('\n', start);
++        if (end == std::string::npos)
++            end = text.size();
++        const std::string line = trim_left(text.substr(start, end - start));
++        if (starts_with(line, ".version")) {
++            facts.version_seen = true;
++        } else if (starts_with(line, ".entry ")) {
++            facts.entries.push_back(name_after(line, 6));
++        } else if (starts_with(line, ".visible .entry")) {
++            facts.entries.push_back(name_after(line, 15));
++        } else if (starts_with(line, ".extern")) {
++            // Any .extern directive is an unresolved symbol: .func for a device
++            // function, .global/.const for a device variable. Both mean the same
++            // thing to the loader -- this module cannot stand alone.
++            facts.declares_extern = true;
++        }
++        if (end == text.size())
++            break;
++        start = end + 1;
++    }
++    std::sort(facts.entries.begin(), facts.entries.end());
++    facts.entries.erase(std::unique(facts.entries.begin(), facts.entries.end()),
++                        facts.entries.end());
++    return facts;
++}
++
++bool read_text_file(const std::filesystem::path& path, std::string& out, std::string& err) {
++    std::FILE* f = std::fopen(path.string().c_str(), "rb");
++    if (f == nullptr) {
++        err = "cannot open " + path.string() + " (errno " + std::to_string(errno) + ")";
++        return false;
++    }
++    std::string text;
++    char buf[65536];
++    std::size_t n = 0;
++    while ((n = std::fread(buf, 1, sizeof(buf), f)) > 0)
++        text.append(buf, n);
++    const bool failed = std::ferror(f) != 0;
++    std::fclose(f);
++    if (failed) {
++        err = "read error in " + path.string();
++        return false;
++    }
++    out = std::move(text);
++    return true;
++}
++
++std::string sha256_of(const std::string& text) {
++    utils::Sha256 h;
++    h.update(text.data(), text.size());
++    return utils::sha256_hex(h.finish());
++}
++
++// Fills one member. `required` decides whether absence is an error: the shared
++// pool may legitimately be absent (a deployment with no shared code), the role
++// member may not.
++bool fill_member(const std::filesystem::path& path, bool required, const char* what,
++                 ModuleMember& out, std::string& err) {
++    std::error_code ec;
++    const bool exists = std::filesystem::is_regular_file(path, ec);
++    if (!exists || ec) {
++        if (required) {
++            err = std::string("missing ") + what + ": " + path.string();
++            return false;
++        }
++        out.present = false;
++        out.path = path.string();
++        return true;
++    }
++    std::string text;
++    if (!read_text_file(path, text, err))
++        return false;
++    const PtxFacts facts = scan_ptx(text);
++    if (!facts.version_seen) {
++        err = std::string(what) + " is not PTX (no .version line): " + path.string();
++        return false;
++    }
++    if (facts.entries.empty()) {
++        err = std::string(what) + " declares no .entry: " + path.string();
++        return false;
++    }
++    out.present = true;
++    out.path = path.string();
++    out.sha256 = sha256_of(text);
++    out.entries = facts.entries;
++    out.declares_extern = facts.declares_extern;
++    return true;
++}
++
++} // namespace
++
++const char* module_link_mode_name(ModuleLinkMode m) noexcept {
++    switch (m) {
++    case ModuleLinkMode::kIndependent:
++        return "independent";
++    case ModuleLinkMode::kLinkAtLoad:
++        return "link_at_load";
++    }
++    return "unknown";
++}
++
++bool plan_role_module(const std::filesystem::path& payload_root,
++                      std::string_view role,
++                      std::string_view arch_tag,
++                      RoleModulePlan& out,
++                      std::string& err) {
++    out = RoleModulePlan{};
++    out.role = std::string(role);
++
++    const std::filesystem::path shared_path =
++        payload_root / "_shared" / "ops" / "shared_ops.ptx";
++    const std::filesystem::path role_path =
++        payload_root / std::filesystem::path(role) / "ops" /
++        (std::string(role) + "_ops.ptx");
++
++    if (!fill_member(role_path, /*required=*/true, "role member", out.role_ops, err))
++        return false;
++    if (!fill_member(shared_path, /*required=*/false, "shared member", out.shared_pool, err))
++        return false;
++
++    if (out.role_ops.declares_extern) {
++        if (!out.shared_pool.present) {
++            err = "role member " + out.role_ops.path +
++                  " declares unresolved device symbols (.extern) but the shared "
++                  "member is missing: " + shared_path.string() +
++                  " -- load-at-link cannot resolve it, and loading it alone fails "
++                  "at cuModuleLoadData";
++            return false;
++        }
++        out.mode = ModuleLinkMode::kLinkAtLoad;
++    } else {
++        out.mode = ModuleLinkMode::kIndependent;
++    }
++
++    out.cache_key = out.shared_pool.present ? out.shared_pool.sha256 : "no-shared";
++    out.cache_key += "|";
++    out.cache_key += out.role_ops.sha256;
++    out.cache_key += "|";
++    out.cache_key += std::string(arch_tag);
++    out.cache_key += "|v1";
++    return true;
++}
++
++bool verify_module_entries(const RoleModulePlan& plan,
++                           const std::vector<std::string>& expected,
++                           std::string& err) {
++    std::vector<std::string> want = expected;
++    std::sort(want.begin(), want.end());
++    want.erase(std::unique(want.begin(), want.end()), want.end());
++
++    std::vector<std::string> missing;
++    std::vector<std::string> extra;
++    std::set_difference(want.begin(), want.end(), plan.role_ops.entries.begin(),
++                        plan.role_ops.entries.end(), std::back_inserter(missing));
++    std::set_difference(plan.role_ops.entries.begin(), plan.role_ops.entries.end(),
++                        want.begin(), want.end(), std::back_inserter(extra));
++
++    if (missing.empty() && extra.empty())
++        return true;
++
++    err = "entry set mismatch for role '" + plan.role + "' in " + plan.role_ops.path;
++    if (!missing.empty()) {
++        err += "; missing:";
++        for (const auto& n : missing)
++            err += " " + n;
++    }
++    if (!extra.empty()) {
++        err += "; extra:";
++        for (const auto& n : extra)
++            err += " " + n;
++    }
++    return false;
++}
++
++std::string describe_plan(const RoleModulePlan& plan) {
++    std::string text = "role=" + plan.role + " mode=" + module_link_mode_name(plan.mode);
++    text += " shared=" + (plan.shared_pool.present ? plan.shared_pool.sha256.substr(0, 12)
++                                                   : std::string("absent"));
++    text += " role_sha=" + plan.role_ops.sha256.substr(0, 12);
++    text += " entries=" + std::to_string(plan.role_ops.entries.size());
++    if (plan.role_ops.declares_extern)
++        text += " extern=yes";
++    return text;
++}
++
++} // namespace twist::kruntime
+diff --git a/modules/utils/paths.cpp b/modules/utils/paths.cpp
+index 638ce16..a79e95a 100644
+--- a/modules/utils/paths.cpp
++++ b/modules/utils/paths.cpp
+@@ -118,6 +118,42 @@ bool kernel_bin_dir(std::filesystem::path& out, ExePathStatus& why)
+     return exe_relative("bin", out, why);
+ }
+ 
++bool kernel_role_dir(std::string_view role, std::filesystem::path& out, ExePathStatus& why)
++{
++    std::filesystem::path bin;
++    if (!kernel_bin_dir(bin, why))
++        return false;
++    out = bin / std::filesystem::path(role);
++    return true;
++}
++
++bool kernel_shared_dir(std::filesystem::path& out, ExePathStatus& why)
++{
++    std::filesystem::path bin;
++    if (!kernel_bin_dir(bin, why))
++        return false;
++    out = bin / "_shared";
++    return true;
++}
++
++bool kernel_role_ptx(std::string_view role, std::filesystem::path& out, ExePathStatus& why)
++{
++    std::filesystem::path dir;
++    if (!kernel_role_dir(role, dir, why))
++        return false;
++    out = dir / "ops" / (std::string(role) + "_ops.ptx");
++    return true;
++}
++
++bool kernel_shared_ptx(std::filesystem::path& out, ExePathStatus& why)
++{
++    std::filesystem::path dir;
++    if (!kernel_shared_dir(dir, why))
++        return false;
++    out = dir / "ops" / "shared_ops.ptx";
++    return true;
++}
++
+ std::optional<std::filesystem::path>
+ walk_up_for(const std::filesystem::path& start,
+             const std::filesystem::path& marker)
+diff --git a/modules/utils/paths.h b/modules/utils/paths.h
+index 165de48..f034df7 100644
+--- a/modules/utils/paths.h
++++ b/modules/utils/paths.h
+@@ -82,6 +82,26 @@ bool settings_dir(std::filesystem::path& out, ExePathStatus& why);      // <depl
+ bool model_archs_root(std::filesystem::path& out, ExePathStatus& why);  // <exe_dir>/model_archs
+ bool kernel_bin_dir(std::filesystem::path& out, ExePathStatus& why);    // <exe_dir>/bin
+ 
++// ── kernel payload 的成员：共享加载模式的输入 ────────────────────────────
++//
++// bin/ 下面有两类成员，本头是它们名字的唯一出处：
++//
++//   <bin>/<role>/ops/<role>_ops.ptx       私有一份（一族一个成员）
++//   <bin>/_shared/ops/shared_ops.ptx      公共一份（计划级，跨 role 复用）
++//
++// 为什么 PTX 单列一个 ops/ 子目录而不是和 libtwist_<role>.so 并排：.so 是
++// SASS 预编路径的产物，.ptx 是 load-time link 路径的产物，两条路径并存期间
++// 谁都不能覆盖谁；分开放，加载器才能如实报「我找到了哪一类」而不是"两个
++// 都有，用哪个看运气"。
++//
++// 这两个函数只拼路径，不碰文件系统（同 exe_relative 的口径：存在性归调用方）。
++bool kernel_role_dir(std::string_view role,
++                     std::filesystem::path& out, ExePathStatus& why);   // <bin>/<role>
++bool kernel_shared_dir(std::filesystem::path& out, ExePathStatus& why); // <bin>/_shared
++bool kernel_role_ptx(std::string_view role,
++                     std::filesystem::path& out, ExePathStatus& why);   // <bin>/<role>/ops/<role>_ops.ptx
++bool kernel_shared_ptx(std::filesystem::path& out, ExePathStatus& why); // <bin>/_shared/ops/shared_ops.ptx
++
+ // 从 `start` 自身开始向上找，返回第一个「其下 marker 存在且是目录」的祖先。
+ // 找不到返回 nullopt。
+ //
+-- 
+2.34.1
+
