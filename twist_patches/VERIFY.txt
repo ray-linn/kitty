@@ -113,3 +113,42 @@ Graph 构造新增 (table, required) 两个可选参数，发射集 = 作者声�
   --audit   -> 14 图、58 个读几何节点、0 个什么都不声明
   --coverage -> 7 族里 6 族干净，head_dim_256 作对照（规则不触发）
 12 张图资产由生成器重生成（非手改），保证 --check 的 token-identical 成立。
+
+=== 0007 (model-families / a6cc942)：三个模型部署 + 35 个公共号落地 ===
+三个部署（ESMFold trunk+fold / ViT / DeepSeek MLA）从 kitty 落到 twist 的
+deploy_policy/{protein_fold,vit,deepseek_mla}/，同时把它们的公共算子在
+krt_op_registry.h 里按「尾号 append」发完：44..78 连续，35 个。
+
+两处口径修正（这才是这轮的重点，不是搬文件）：
+1) 发号从两个变成一处。kitty 的 op_ledger 原来自己选基号 64（next 99），
+   于是 Concat 65 与 Clamp 65 在不同计划里同时存在而编译器一声不响——没有任何
+   部署包含另一个。现在 base = twist 注册表尾号 + 1（op_ledger.base_from_registry），
+   台账只记录不决定；tests/test_model_families.py 判「台账号 == 注册表号」与
+   「band 连续无洞」。
+2) 三包各占一个命名空间。三份生成物原来都落 twist::dense，任何同时包含两包的
+   TU 都会撞名重定义——而"同时包含"正是发布前要做的检查。现在落
+   twist::dense::{protein_fold,vit,deepseek_mla}，骨架与数据侧接口仍是
+   dense_llm 那一份，不复制。
+
+判据（twist 侧，host-only，ctest -R model_families）：
+  kernel/test/model_families_rig.cpp  17/17 PASS（P1 集大小 31/9/10、P2 族不重复、
+  P3 同一 id 不指两族、P4 闭包项 == 注册表常量、P5 域号互异 5/6/7、P6 无私有域号、
+  N1 负向量：Linear=2 三包共用不算撞号）
+
+判据（kitty 侧，pytest）：59 passed（含新 tests/test_model_families.py 5 条：
+台账==注册表、band 无洞、三包同处一个 TU 能编过、共用符号同号、基号==尾号+1）
+
+诚实清单（补丁里也写了，deploy_policy/MODEL_FAMILIES.md）：
+  · 35 个号没有 descriptor 面、没有 kernel：部署侧 host plane 在 command 期
+    点名拒绝，不静默（同 KRT_OP_GELU_UNARY=43 的裁定）
+  · 三份部署都没有 .graph，只有 graphs/SEGMENTATION.md（生成器不发明拓扑）
+  · 三份部署都没有 host 骨架，各自 CMakeLists.txt 显式 FATAL_ERROR 拒绝配置
+  · MLA 的 KV 面只走 FusedMlaKvWrite；latent 24 ≠ heads_kv*head_dim 64，
+    走通用 StoreKvcache 会在生成期被 kv_face_gate 拒
+
+顺手修的 kitty 债（都是 0006 落地的连带）：
+  · tests/cpp/graph_gate.cpp 改用带 param 表的 GraphLoaderParse（否则 dense_llm
+    声明了 param 的图在 gate 里被判"无表可验"）
+  · pkgen/validate.py 的 gate 编译补 -I <twist>/deploy_policy/dense_llm
+  · 两处 provisional_header 只补 twist 还没有的名字（否则合并后
+    "redeclared as different kind of entity"）

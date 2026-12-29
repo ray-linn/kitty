@@ -111,12 +111,16 @@ def test_mla_pack_never_claims_the_generic_store(tmp_path):
     register = (out / "REGISTER.md").read_text(encoding="utf-8")
     assert "FusedMlaKvWrite" in register and "无法承载" in register
 
-    # numbers come from the ledger, not from this plan's base
+    # numbers come from twist's registry — the single issuer — not from this
+    # plan's base and not from the ledger's opinion (the ledger only records).
     ops, _ = resolve_ops(plan, profile, OpLedger.load(ledger_path))
     nums = {o.family: (o.number, o.source) for o in ops}
-    assert nums["Add"] == (64, "ledger")
-    assert nums["MatMul"] == (76, "ledger")
-    assert nums["RSqrt"][0] == 97 and nums["ReduceMean"][0] == 98
+    reg = profile.families
+    assert nums["Add"][0] == reg["KRT_OP_ADD"]
+    assert nums["MatMul"][0] == reg["KRT_OP_MAT_MUL"]
+    assert nums["RSqrt"][0] == reg["KRT_OP_RSQRT"]
+    assert nums["ReduceMean"][0] == reg["KRT_OP_REDUCE_MEAN"]
+    assert all(src == "twist_registry" for _, src in nums.values())
 
     if shutil.which("g++") is None:
         pytest.skip("no g++")

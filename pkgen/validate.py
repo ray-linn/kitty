@@ -147,7 +147,10 @@ class Validator:
         cmd = ["g++", "-std=c++17", "-O1", "-o", str(exe),
                str(TESTS_DIR / "cpp" / "graph_gate.cpp"),
                str(twist / "kernel/fiber/graph_loader.cpp"),
-               *self._incs([twist / "kernel", twist / "kernel/kruntime"]),
+               # deploy_policy/dense_llm carries families/callgraph_params.h: the
+               # param vocabulary a graph with declared facts must be parsed against.
+               *self._incs([twist / "kernel", twist / "kernel/kruntime",
+                            twist / "deploy_policy/dense_llm"]),
                f'-DGATE_OPS_HEADER="{self.deployment}/families/{variant}/{variant}_ops.h"',
                f"-DGATE_NS={variant}", f"-DGATE_OPS=k{vp}Ops",
                f"-DGATE_COUNT=k{vp}OpCount"]

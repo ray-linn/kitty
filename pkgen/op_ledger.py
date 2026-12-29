@@ -9,6 +9,14 @@ So minting is not a plan-local act: the ledger records every family ever given a
 number, and a later deployment reuses it instead of minting a second one. The
 ledger is a plain yaml file kept in the repo; it is the human's merge list and
 the generator's memory.
+
+The base is NOT a constant. twist's `sdk/include/kruntime/krt_op_registry.h` is
+the single issuer for the public domain (`opid 发号纪律`: append at the tail,
+never reclaim, never shift), so a family minted here must land on the number
+that file will hand out next — i.e. tail + 1 — otherwise "the number this plan
+carries" and "the number twist will compile" are two different numbers and
+nothing notices until someone merges both. `base_from_registry` reads the tail
+out of the real header.
 """
 from __future__ import annotations
 
@@ -18,6 +26,36 @@ from pathlib import Path
 import yaml
 
 SCHEMA_VERSION = 1
+
+
+def registry_tail(registry_header: Path) -> int:
+    """The last value in twist's public opid enum — i.e. what it will hand out next.
+
+    The enum auto-increments from KRT_OP_FIRST (=1); an entry may pin its own
+    value. Walking it in order reproduces the compiler's arithmetic without
+    compiling anything.
+    """
+    text = registry_header.read_text(encoding="utf-8")
+    body = text.split("KRT_OP_FIRST", 1)[1]
+    body = body.split("};", 1)[0]          # the enum body
+    value = 1
+    for line in body.splitlines():
+        line = line.split("//", 1)[0].strip().rstrip(",").strip()
+        if not line or "=" in line and "KRT_OP_" not in line:
+            continue
+        if "=" in line:
+            rhs = line.split("=", 1)[1].strip()
+            if rhs.isdigit():
+                value = int(rhs)
+                continue
+        if line.startswith("KRT_OP_"):
+            value += 1 if value != 1 or line != "KRT_OP_FIRST" else 0
+    return value
+
+
+def base_from_registry(twist_root: Path) -> int:
+    hdr = twist_root / "sdk/include/kruntime/krt_op_registry.h"
+    return registry_tail(hdr) + 1
 
 
 def _norm(name: str) -> str:

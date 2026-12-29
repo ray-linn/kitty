@@ -1,0 +1,2258 @@
+From a6cc9420d37d7f05c61336e5669eadef4a975e9d Mon Sep 17 00:00:00 2001
+From: octo <octo@localhost>
+Date: Tue, 29 Dec 2026 11:32:59 +0800
+Subject: [PATCH] model families: three deployments land, and the 35 op numbers
+ they need
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+Three deployments generated offline (kitty) now sit in the tree as policy roots:
+protein_fold (ESMFold trunk + folding trunk), vit (patch conv + SDPA),
+deepseek_mla (latent KV). Each carries its own contracts/supported_ops.h, its
+family directory (closure / policy / command TU / registry.yaml) and nothing
+else — no kernels, no graph assets, no host skeleton, and each one's
+CMakeLists.txt refuses to configure until its host archive exists.
+
+The numbers. 35 public families are minted here, 44..78, contiguous at the tail
+of the public table and nowhere else:
+
+  the issuer is sdk/include/kruntime/krt_op_registry.h, per its own discipline
+  (append at the tail, never reclaim, never shift). The offline generator used to
+  mint from a base it chose itself (64), which is how Concat 65 and Clamp 65 both
+  existed in different plans with no compile error anywhere — no deployment
+  includes another, so nothing could notice. The ledger now records what this
+  table will hand out (tail + 1) instead of deciding it.
+
+  numbers before faces, and said so: none of the 35 has a descriptor face or a
+  kernel. A deployment's host plane refuses them at command time by name, not
+  silently (same ruling as KRT_OP_GELU_UNARY = 43). Their only consumer today is
+  a kSupportedOps closure, and the closures have no graphs to run.
+
+Three deployment ids: KRT_DEP_PROTEIN_FOLD = 5, KRT_DEP_VIT = 6,
+KRT_DEP_DEEPSEEK_MLA = 7. They are also the private-op domain byte, so they must
+be distinct — the three families' private domains are invisible to each other.
+
+One thing had to change on the way in: each pack had been emitted into
+`twist::dense`, so any translation unit holding two of them was a redefinition of
+`KrtOpId` / `kSupportedOps`. They now live in `twist::dense::protein_fold` /
+`::vit` / `::deepseek_mla`; the host skeleton and the data-side interfaces
+(DenseHostPlane / AttentionPolicy) are still the single dense_llm copy.
+
+Judged by kernel/test/model_families_rig.cpp (new, host-only, ctest, and the
+reason the namespaces changed — it includes all three packs in ONE TU):
+  P1 closure sizes 31 / 9 / 10        P2 each closure names a family once
+  P3 an id shared by two closures names one family
+  P4 closure entry == registry constant (index -> symbol -> number, all three)
+  P5 deployment ids distinct, inside the domain byte
+  P6 every closure entry sits in the public domain (the plans' private_candidate
+     is empty, and this is where that claim is falsifiable)
+  N1 negative: Linear = 2 really is shared by all three, so "sets are disjoint"
+     would be the wrong check
+  -> 17/17 PASS
+
+deepseek_mla also pins the KV face in writing (deploy_policy/MODEL_FAMILIES.md):
+a cache row is latent 24 elements (kv_lora 16 + qk_rope 8), not
+heads_kv*head_dim = 64, so FusedMlaKvWrite is the only way to write it and the
+generic StoreKvcache is refused at generation time.
+---
+ deploy_policy/MODEL_FAMILIES.md               |  57 +++++
+ deploy_policy/deepseek_mla/CMakeLists.txt     |   9 +
+ .../deepseek_mla/contracts/supported_ops.h    |  51 +++++
+ .../deepseek_mla/families/CMakeLists.txt      |  13 ++
+ .../deepseek_mla/families/attention_policy.h  | 121 ++++++++++
+ .../deepseek_mla/families/family_policies.h   |  23 ++
+ .../deepseek_mla/families/mla/CMakeLists.txt  |   4 +
+ .../families/mla/graphs/SEGMENTATION.md       |  27 +++
+ .../families/mla/mla_commands.cpp             |  57 +++++
+ .../deepseek_mla/families/mla/mla_ops.h       |  42 ++++
+ .../deepseek_mla/families/mla/mla_policy.h    |  39 ++++
+ .../deepseek_mla/families/mla/qualified.yaml  |   3 +
+ .../deepseek_mla/families/mla/registry.yaml   |  15 ++
+ .../plugin/attention_commands.cpp             |  48 ++++
+ deploy_policy/protein_fold/CMakeLists.txt     |   9 +
+ .../protein_fold/contracts/supported_ops.h    |  93 ++++++++
+ .../protein_fold/families/CMakeLists.txt      |  13 ++
+ .../protein_fold/families/attention_policy.h  | 121 ++++++++++
+ .../families/esmfold/CMakeLists.txt           |   4 +
+ .../families/esmfold/esmfold_commands.cpp     | 120 ++++++++++
+ .../families/esmfold/esmfold_ops.h            |  67 ++++++
+ .../families/esmfold/esmfold_policy.h         |  39 ++++
+ .../families/esmfold/graphs/SEGMENTATION.md   |  27 +++
+ .../families/esmfold/qualified.yaml           |   3 +
+ .../families/esmfold/registry.yaml            |  15 ++
+ .../protein_fold/families/family_policies.h   |  23 ++
+ .../plugin/attention_commands.cpp             |  48 ++++
+ deploy_policy/vit/CMakeLists.txt              |   9 +
+ deploy_policy/vit/contracts/supported_ops.h   |  49 ++++
+ deploy_policy/vit/families/CMakeLists.txt     |  13 ++
+ deploy_policy/vit/families/attention_policy.h | 121 ++++++++++
+ deploy_policy/vit/families/family_policies.h  |  23 ++
+ deploy_policy/vit/families/vit/CMakeLists.txt |   4 +
+ .../vit/families/vit/graphs/SEGMENTATION.md   |  27 +++
+ deploy_policy/vit/families/vit/qualified.yaml |   3 +
+ deploy_policy/vit/families/vit/registry.yaml  |  15 ++
+ .../vit/families/vit/vit_commands.cpp         |  54 +++++
+ deploy_policy/vit/families/vit/vit_ops.h      |  41 ++++
+ deploy_policy/vit/families/vit/vit_policy.h   |  39 ++++
+ .../vit/plugin/attention_commands.cpp         |  48 ++++
+ kernel/test/CMakeLists.txt                    |  16 ++
+ kernel/test/model_families_rig.cpp            | 213 ++++++++++++++++++
+ sdk/include/kruntime/krt_op_registry.h        |  68 +++++-
+ 43 files changed, 1833 insertions(+), 1 deletion(-)
+ create mode 100644 deploy_policy/MODEL_FAMILIES.md
+ create mode 100644 deploy_policy/deepseek_mla/CMakeLists.txt
+ create mode 100644 deploy_policy/deepseek_mla/contracts/supported_ops.h
+ create mode 100644 deploy_policy/deepseek_mla/families/CMakeLists.txt
+ create mode 100644 deploy_policy/deepseek_mla/families/attention_policy.h
+ create mode 100644 deploy_policy/deepseek_mla/families/family_policies.h
+ create mode 100644 deploy_policy/deepseek_mla/families/mla/CMakeLists.txt
+ create mode 100644 deploy_policy/deepseek_mla/families/mla/graphs/SEGMENTATION.md
+ create mode 100644 deploy_policy/deepseek_mla/families/mla/mla_commands.cpp
+ create mode 100644 deploy_policy/deepseek_mla/families/mla/mla_ops.h
+ create mode 100644 deploy_policy/deepseek_mla/families/mla/mla_policy.h
+ create mode 100644 deploy_policy/deepseek_mla/families/mla/qualified.yaml
+ create mode 100644 deploy_policy/deepseek_mla/families/mla/registry.yaml
+ create mode 100644 deploy_policy/deepseek_mla/plugin/attention_commands.cpp
+ create mode 100644 deploy_policy/protein_fold/CMakeLists.txt
+ create mode 100644 deploy_policy/protein_fold/contracts/supported_ops.h
+ create mode 100644 deploy_policy/protein_fold/families/CMakeLists.txt
+ create mode 100644 deploy_policy/protein_fold/families/attention_policy.h
+ create mode 100644 deploy_policy/protein_fold/families/esmfold/CMakeLists.txt
+ create mode 100644 deploy_policy/protein_fold/families/esmfold/esmfold_commands.cpp
+ create mode 100644 deploy_policy/protein_fold/families/esmfold/esmfold_ops.h
+ create mode 100644 deploy_policy/protein_fold/families/esmfold/esmfold_policy.h
+ create mode 100644 deploy_policy/protein_fold/families/esmfold/graphs/SEGMENTATION.md
+ create mode 100644 deploy_policy/protein_fold/families/esmfold/qualified.yaml
+ create mode 100644 deploy_policy/protein_fold/families/esmfold/registry.yaml
+ create mode 100644 deploy_policy/protein_fold/families/family_policies.h
+ create mode 100644 deploy_policy/protein_fold/plugin/attention_commands.cpp
+ create mode 100644 deploy_policy/vit/CMakeLists.txt
+ create mode 100644 deploy_policy/vit/contracts/supported_ops.h
+ create mode 100644 deploy_policy/vit/families/CMakeLists.txt
+ create mode 100644 deploy_policy/vit/families/attention_policy.h
+ create mode 100644 deploy_policy/vit/families/family_policies.h
+ create mode 100644 deploy_policy/vit/families/vit/CMakeLists.txt
+ create mode 100644 deploy_policy/vit/families/vit/graphs/SEGMENTATION.md
+ create mode 100644 deploy_policy/vit/families/vit/qualified.yaml
+ create mode 100644 deploy_policy/vit/families/vit/registry.yaml
+ create mode 100644 deploy_policy/vit/families/vit/vit_commands.cpp
+ create mode 100644 deploy_policy/vit/families/vit/vit_ops.h
+ create mode 100644 deploy_policy/vit/families/vit/vit_policy.h
+ create mode 100644 deploy_policy/vit/plugin/attention_commands.cpp
+ create mode 100644 kernel/test/model_families_rig.cpp
+
+diff --git a/deploy_policy/MODEL_FAMILIES.md b/deploy_policy/MODEL_FAMILIES.md
+new file mode 100644
+index 0000000..5928dc7
+--- /dev/null
++++ b/deploy_policy/MODEL_FAMILIES.md
+@@ -0,0 +1,57 @@
++# 三个模型自持部署（model-owned families）
++
++2026-12-29 落地。每一份都是 kitty（离线生成器）产出，人不手改；
++`sdk/include/kruntime/krt_op_registry.h` 是公共域唯一的发号点，这里的号从它的
++尾号连续承接（44..78），不在部署侧自选。
++
++| 部署 | 域号 | 族目录 | 默认集 | 私有算子 | 图资产 |
++|---|---|---|---|---|---|
++| `deploy_policy/protein_fold/` | `KRT_DEP_PROTEIN_FOLD = 5` | `families/esmfold/` | 31 | 0（`private_candidate` 空） | 无，只有 `graphs/SEGMENTATION.md` |
++| `deploy_policy/vit/` | `KRT_DEP_VIT = 6` | `families/vit/` | 9 | 0 | 同上 |
++| `deploy_policy/deepseek_mla/` | `KRT_DEP_DEEPSEEK_MLA = 7` | `families/mla/` | 10 | 0 | 同上 |
++
++## 这三份各自"有"什么、"没有"什么
++
++有：部署根、族目录、`contracts/supported_ops.h`（本部署默认算子集）、
++`families/<fam>/<fam>_ops.h`（闭包）、`<fam>_policy.h`（一行策略）、
++`<fam>_commands.cpp`（注册点）、`families/family_policies.h`（族聚合）、
++`registry.yaml` / `qualified.yaml`（模型注册面）。
++
++**没有**（生成器不假装有）：
++
++1. **kernel 实现一个都没有。** 44..78 这批号里最新的 35 个公共算子（Add / Mul /
++   MatMul / Softmax / Conv2d / Sdpa / …）只发了号，没有 descriptor 面。部署侧
++   host plane 对它们按「无 descriptor 面」在 command 期拒绝并点名，不静默跳过
++   （同 `KRT_OP_GELU_UNARY = 43` 的裁定）。
++2. **图资产一个都没有。** 每个族目录只有 `graphs/SEGMENTATION.md`：它写该切几段、
++   哪几格切不动、为什么。生成器不发明拓扑，也不拿"能跑通的最小图"冒充模型图。
++3. **host 骨架没有。** 三份部署根各自的 `CMakeLists.txt` 在没有 `twist_<dep>_host`
++   时显式 `FATAL_ERROR`——半个链接的模块比配置失败难查得多。要接骨架时按
++   `deploy_policy/dense_llm/` 的 walker 接线与 settings 拷贝照做。
++
++## 这一格最容易含糊过去：MLA 的 KV 面
++
++DeepSeek-V3/V4 的 cache 一行是 latent 24 元素（`kv_lora 16 + qk_rope 8`），不是
++`heads_kv*head_dim`（4×16 = 64）。`SdkStoreKvDesc` 的 kv_width 几何承诺承载不了它，
++所以：
++
++- 写 cache 只能走 `KRT_OP_FUSED_MLA_KV_WRITE = 19`；
++- 走 `KRT_OP_STORE_KVCACHE = 5` 会被 pkgen 的 `kv_face_gate` 在生成期拒掉
++  （负向量见 kitty `tests/test_kv_face.py`）；
++- 所以 MLA 闭包里**没有** KV 写算子：KV 只接接口，模型族的图不许碰它。
++
++## 判据
++
++- `kernel/test/model_families_rig.cpp`（host-only，`ctest -R model_families`）：
++  三包同处一个 TU，判 P1 集大小 / P2 族不重复 / P3 同一 id 不指两族 /
++  P4 闭包项 == 注册表号 / P5 域号互异且贴 8 位域字节 / P6 无私有域号，
++  外加负向量 N1（三包共用 `Linear = 2` 不算撞号）。
++- 生成侧（kitty）：`pytest` 判「台账号 == twist 注册表号」与「三包同处一个 TU」。
++
++## 为什么三包的算子身份各占一个命名空间
++
++三包是分三次生成的，每一份都以为自己是唯一的部署：默认集都落在
++`twist::dense` 里。任何同时包含两包的 TU 都会撞名重定义——而"同时包含"正是
++发布前要做的检查。现在各自落 `twist::dense::protein_fold` / `::vit` /
++`::deepseek_mla`，骨架与数据侧接口（`DenseHostPlane` / `AttentionPolicy`）仍复用
++`twist::dense` 那一份，不复制。
+diff --git a/deploy_policy/deepseek_mla/CMakeLists.txt b/deploy_policy/deepseek_mla/CMakeLists.txt
+new file mode 100644
+index 0000000..a1c9c95
+--- /dev/null
++++ b/deploy_policy/deepseek_mla/CMakeLists.txt
+@@ -0,0 +1,9 @@
++# deploy_policy/deepseek_mla/CMakeLists.txt — 本部署根的骨架（GENERATED）。
++#
++# 只装族：host 骨架（walker 接线、settings/registry 拷贝、cublasLt）没有生成。
++# 在它落地之前这里显式拒绝配置——半个链接的模块比配置失败难查得多。
++if(NOT TARGET twist_deepseek_mla_host)
++    message(FATAL_ERROR "deepseek_mla: host archive twist_deepseek_mla_host 不存在；族包先落地，骨架后接")
++endif()
++
++add_subdirectory(families)
+diff --git a/deploy_policy/deepseek_mla/contracts/supported_ops.h b/deploy_policy/deepseek_mla/contracts/supported_ops.h
+new file mode 100644
+index 0000000..848177f
+--- /dev/null
++++ b/deploy_policy/deepseek_mla/contracts/supported_ops.h
+@@ -0,0 +1,51 @@
++// deploy_policy/deepseek_mla/contracts/supported_ops.h — 本部署的默认算子集。
++//
++// GENERATED by pkgen bootstrap. 两半的来源不同，改的时候别混：
++//   reuse      : twist 公共域名已经发过号，这里只是把它们列进本部署的默认集；
++//   new_public : 本部署要新增的公共域，号来自 patches/krt_op_registry.txt，
++//                那个补丁是人合并的（全局身份，不由生成器改）。
++//
++// 每个模型族只能引用 kSupportedOps[i] 或自带私有 opid（krt_make_private_op_id），
++// 不允许在自己的闭包里重写一次公共号。
++#pragma once
++
++#include <cstddef>
++
++#include <kruntime/krt_op_id64.h>
++#include <kruntime/krt_op_registry.h>
++
++namespace twist::dense::deepseek_mla {
++enum class KrtOpId : KrtOpId64 {
++    Linear = 0x0000000200000003,
++    Add = krt_make_op_id_v2(KRT_OP_ADD, KRT_NS_TWIST, KRT_DTYPE_BF16),
++    Concat = krt_make_op_id_v2(KRT_OP_CONCAT, KRT_NS_TWIST, KRT_DTYPE_BF16),
++    MatMul = krt_make_op_id_v2(KRT_OP_MAT_MUL, KRT_NS_TWIST, KRT_DTYPE_BF16),
++    Mul = krt_make_op_id_v2(KRT_OP_MUL, KRT_NS_TWIST, KRT_DTYPE_BF16),
++    Pow = krt_make_op_id_v2(KRT_OP_POW, KRT_NS_TWIST, KRT_DTYPE_BF16),
++    RSqrt = krt_make_op_id_v2(KRT_OP_RSQRT, KRT_NS_TWIST, KRT_DTYPE_BF16),
++    ReduceMean = krt_make_op_id_v2(KRT_OP_REDUCE_MEAN, KRT_NS_TWIST, KRT_DTYPE_BF16),
++    Softmax = krt_make_op_id_v2(KRT_OP_SOFTMAX, KRT_NS_TWIST, KRT_DTYPE_BF16),
++    Sub = krt_make_op_id_v2(KRT_OP_SUB, KRT_NS_TWIST, KRT_DTYPE_BF16),
++};
++
++inline constexpr KrtOpId64 kSupportedOps[] = {
++    static_cast<KrtOpId64>(KrtOpId::Linear),
++    static_cast<KrtOpId64>(KrtOpId::Add),
++    static_cast<KrtOpId64>(KrtOpId::Concat),
++    static_cast<KrtOpId64>(KrtOpId::MatMul),
++    static_cast<KrtOpId64>(KrtOpId::Mul),
++    static_cast<KrtOpId64>(KrtOpId::Pow),
++    static_cast<KrtOpId64>(KrtOpId::RSqrt),
++    static_cast<KrtOpId64>(KrtOpId::ReduceMean),
++    static_cast<KrtOpId64>(KrtOpId::Softmax),
++    static_cast<KrtOpId64>(KrtOpId::Sub),
++};
++inline constexpr std::size_t kSupportedOpCount =
++    sizeof(kSupportedOps) / sizeof(kSupportedOps[0]);
++
++static_assert(sizeof(kSupportedOps) / sizeof(kSupportedOps[0]) == kSupportedOpCount,
++              "kSupportedOps and kSupportedOpCount disagree");
++static_assert(krt_ops_unique(kSupportedOps, kSupportedOpCount),
++              "the default op set declares each family once");
++
++}  // namespace twist::dense::deepseek_mla
+diff --git a/deploy_policy/deepseek_mla/families/CMakeLists.txt b/deploy_policy/deepseek_mla/families/CMakeLists.txt
+new file mode 100644
+index 0000000..0a5b429
+--- /dev/null
++++ b/deploy_policy/deepseek_mla/families/CMakeLists.txt
+@@ -0,0 +1,13 @@
++# deploy_policy/deepseek_mla/families/CMakeLists.txt — 族目录自动发现。
++#
++# 每个 families/<variant>/ 自带 CMakeLists.txt，把自己的 TU 追加进本部署的 host
++# archive。加一个族 = 加一个目录；本文件不点任何族名（GENERATED 同 dense_llm 口径）。
++file(GLOB _fam_dirs LIST_DIRECTORIES true CONFIGURE_DEPENDS
++    "${CMAKE_CURRENT_SOURCE_DIR}/*")
++foreach(_dir IN LISTS _fam_dirs)
++    if(NOT IS_DIRECTORY "${_dir}" OR NOT EXISTS "${_dir}/CMakeLists.txt")
++        continue()
++    endif()
++    get_filename_component(_name "${_dir}" NAME)
++    add_subdirectory("${_dir}" "${CMAKE_CURRENT_BINARY_DIR}/${_name}")
++endforeach()
+diff --git a/deploy_policy/deepseek_mla/families/attention_policy.h b/deploy_policy/deepseek_mla/families/attention_policy.h
+new file mode 100644
+index 0000000..72ea0fe
+--- /dev/null
++++ b/deploy_policy/deepseek_mla/families/attention_policy.h
+@@ -0,0 +1,121 @@
++// COPIED by pkgen from deploy_policy/dense_llm/families/attention_policy.h
++// source sha256 = fb89f440d9329a81c0735ef44f63fcdd7687a4d6fedbcc269ac0ec571af44ace
++// DEBT: two copies of the data-side interface exist. `pkgen check-contract`
++// compares this fingerprint with the source and fails on drift -- until the
++// interface gets a shared home (sdk or modules), this is the cheapest honest guard.
++
++// families/attention_policy.h — the data-side interface of a dense_llm
++// attention policy.
++//
++// A model-attention family lives in deploy_policy/dense_llm/families/<variant>/:
++// its graphs, its op closure (common ops ∪ its private opids), its qualified-model
++// list (qualified.yaml: `- fingerprint:` rows for trialed structures,
++// `- arch:` rows for whole architecture families) and its A-side
++// command handlers. The dense skeleton keeps only the family-neutral half
++// (geometry, layout, planes, walker wiring) and asks the active attention
++// policy for the family-specific pieces.
++//
++// There is ONE active attention policy per process (deployment_bind.h: ONE
++// ACTIVE BINDING at a time): the table is static data compiled into the DLL,
++// and select_attention_policy() pins the one a loaded checkpoint asked for.
++// No multiple DLLs.
++#pragma once
++
++#include <cstddef>
++#include <cstdint>
++
++#include <kruntime/krt_op_id64.h>
++
++namespace twist::dense {
++
++struct DenseNodeBinding;
++
++namespace host { class DenseHostPlane; }
++
++namespace families {
++
++// Explicit capabilities an attention policy declares. These are read by the
++// family-neutral skeleton (e.g. the weight-binding side) instead of guessing
++// from the shape of the op closure: closure contents may grow or shrink
++// without changing what the model needs.
++enum AttentionPolicyFlag : std::uint32_t {
++    kAttentionPolicyFlagNone      = 0u,
++    kAttentionPolicyNeedsQkNorm   = 1u << 0,  // reads per-head q/k norm slabs
++    // This policy's graphs serve MORE THAN ONE checkpoint, so the geometry each
++    // node reads cannot be assumed: every node whose descriptor reads a config
++    // fact must name it (`param <node> <fact>[,<fact>...]`), and load refuses a
++    // graph that leaves one out. A width-specific policy (head_dim_256) does NOT
++    // set this: it admits one geometry, so its graphs may stay silent.
++    kAttentionPolicyServesManyWidths = 1u << 1,
++};
++
++// One attention policy's static description. Strings and arrays have static
++// lifetime; none is owned or freed.
++struct AttentionPolicy {
++    const char*        name;            // directory under families/ (e.g. "gqa")
++    const char* const* claims;          // attn_kind names this policy answers
++    std::size_t        claim_count;
++    const char* const* call_sequence;   // graph paths, one per step, relative
++                                        // to the dense_llm asset root
++    std::size_t        call_count;
++    const KrtOpId64*   closure;         // common ops ∪ private opids
++    std::size_t        closure_count;
++    const char*        qualified_yaml;  // qualified-model list, relative to families root
++    std::uint32_t      flags;           // AttentionPolicyFlag bits
++    // Shape seat: the head_dim this row was written for, or 0 for "any".
++    //
++    // The number itself is NOT owned here. config.json -> facts -> DenseGeom
++    // stays the only solver, and DenseLinearBinding / the attention arms both
++    // read it through DenseGeom::qkv_w()/q_w()/head_dim. A row that pins a
++    // seat only *accepts* that number: verify_policy_seat() refuses a
++    // checkpoint deriving a different head_dim, so "route to another family"
++    // can never become a second, silent entrance for a shape.
++    std::uint32_t      seat_head_dim = 0u;
++};
++
++// The registered table (defined in families/attention_policies.h — one row
++// per policy).
++const AttentionPolicy* const* attention_policy_table(std::size_t& count) noexcept;
++
++// The active policy slot. Process-wide because a deployment DLL carries ONE
++// active binding; load_dense_model() pins the selected policy here before the
++// host plane reads its call sequence / closure.
++namespace detail {
++inline const AttentionPolicy*& active_slot() noexcept
++{
++    static const AttentionPolicy* slot = nullptr;
++    return slot;
++}
++} // namespace detail
++
++inline void select_attention_policy(const AttentionPolicy* p) noexcept
++{
++    detail::active_slot() = p;
++}
++
++inline const AttentionPolicy* active_attention_policy() noexcept
++{
++    if (detail::active_slot() != nullptr) return detail::active_slot();
++    std::size_t n = 0;
++    const AttentionPolicy* const* table = attention_policy_table(n);
++    return n > 0 ? table[0] : nullptr;
++}
++
++inline std::size_t active_call_count() noexcept
++{
++    const AttentionPolicy* p = active_attention_policy();
++    return p != nullptr ? p->call_count : 0;
++}
++
++// Build one node's host command by asking the policy's registered handler
++// (defined in plugin/attention_commands.cpp — it lives in the host archive
++// because the handler needs the concrete DenseHostPlane). Passing void* across
++// this seam keeps the data header free of the fiber/host type.
++void attention_build_command(const AttentionPolicy& policy,
++                       host::DenseHostPlane& plane,
++                       std::uint32_t tpl, std::uint32_t node,
++                       std::uint32_t family, const DenseNodeBinding* binding,
++                       void* out_cmd);
++
++} // namespace families
++} // namespace twist::dense
+diff --git a/deploy_policy/deepseek_mla/families/family_policies.h b/deploy_policy/deepseek_mla/families/family_policies.h
+new file mode 100644
+index 0000000..f216369
+--- /dev/null
++++ b/deploy_policy/deepseek_mla/families/family_policies.h
+@@ -0,0 +1,23 @@
++// deploy_policy/deepseek_mla/families/family_policies.h — 模型族策略表
++//（GENERATED by pkgen bootstrap）。
++//
++// 加一个族 = 加一个目录 + 这里一行；骨架不改。
++#pragma once
++
++#include <cstddef>
++
++#include "mla/mla_policy.h"
++
++namespace twist::deepseek_mla::families {
++
++inline const families::AttentionPolicy* const* family_policy_table(
++    std::size_t& count) noexcept
++{
++    static const families::AttentionPolicy* const kTable[] = {
++        &mla::kPolicy,
++    };
++    count = sizeof(kTable) / sizeof(kTable[0]);
++    return kTable;
++}
++
++} // namespace twist::dense::families
+diff --git a/deploy_policy/deepseek_mla/families/mla/CMakeLists.txt b/deploy_policy/deepseek_mla/families/mla/CMakeLists.txt
+new file mode 100644
+index 0000000..cf70b1f
+--- /dev/null
++++ b/deploy_policy/deepseek_mla/families/mla/CMakeLists.txt
+@@ -0,0 +1,4 @@
++# deploy_policy/deepseek_mla/families/mla/CMakeLists.txt — 该族的 TU 追加
++# 进本部署的 host archive（GENERATED by pkgen bootstrap）。
++target_sources(twist_deepseek_mla_host PRIVATE
++    "${CMAKE_CURRENT_SOURCE_DIR}/mla_commands.cpp")
+diff --git a/deploy_policy/deepseek_mla/families/mla/graphs/SEGMENTATION.md b/deploy_policy/deepseek_mla/families/mla/graphs/SEGMENTATION.md
+new file mode 100644
+index 0000000..1414a38
+--- /dev/null
++++ b/deploy_policy/deepseek_mla/families/mla/graphs/SEGMENTATION.md
+@@ -0,0 +1,27 @@
++# mla 图分段计划（未生成）
++
++图资产不是从清单表推出来的，是从导出的 ATen 图推出来的。当前状态：
++
++- `kPolicy.call_count == 0`：加载期会因为「没有图」而拒绝启动，而不是跑一半。
++- 缺口：0 个族号需要先合并 `patches/krt_op_registry.txt`，
++  否则这些 `KRT_OP_*` 名字在本部署里不存在。
++
++## 分段要解决的硬约束
++
++| 约束 | 数值 | 出处 |
++|---|---|---|
++| 单图节点上限 | 16 | `kernel/twist/graph_limits.h` KRT_DAG_MAX_NODES |
++| 单图边上限 | 16 | 同上 KRT_DAG_MAX_EDGES |
++| 每图模板数 | 2 | `kernel/twist/program_types.h` KRT_PROGRAM_MAX_TEMPLATES |
++
++ESMFold 的导出图有数千节点，所以它一个图装不下：`call_sequence` 必须是**一串**图，
++每个图 ≤16 节点、≤2 模板。这就把"生成族"变成了"生成分段"：先按块边界切
++（embedding / trunk ×N / IPA / structure module / heads），再在每个块内按 16 节点切，
++切点必须是张量生命周期的边界（跨段传递的只有 plane 槽，不是中间张量）。
++
++## 待办顺序
++
++1. 合并注册补丁，让上面那 0 个号真的存在；
++2. 写分段器（导出图 → 每段 ≤16 节点的 .graph 序列），产物用
++   `devtool/callgraph --check` 复核（DSL 是图的唯一前端，生成器不另立格式）；
++3. 段内节点绑到 `kSupportedOps[i]` 或私有 opid，`bind` 只写槽引用，不写形状。
+diff --git a/deploy_policy/deepseek_mla/families/mla/mla_commands.cpp b/deploy_policy/deepseek_mla/families/mla/mla_commands.cpp
+new file mode 100644
+index 0000000..ae284c8
+--- /dev/null
++++ b/deploy_policy/deepseek_mla/families/mla/mla_commands.cpp
+@@ -0,0 +1,57 @@
++// mla/mla_commands.cpp — 该族的 A 侧节点处理（GENERATED by pkgen bootstrap）。
++//
++// 唯一把图节点的 SDK family 变成一个 host command 的地方。骨架替它服务的那些族
++// 直接委派给 DenseHostPlane 的描述符构造；还没有 descriptor 面的族在命令期就
++// 拒绝——装载不是一次静默的错误答案（同 dense_llm 的 gpt_neox_commands.cpp 口径）。
++#include "mla_policy.h"
++
++#include <plugin/dense_host_plane.h>
++
++#include <kruntime/krt_op_registry.h>
++
++#include <string>
++
++namespace twist::dense::families::mla {
++
++void mla_command(void *plane, std::uint32_t tpl, std::uint32_t node,
++                      std::uint32_t family, const void *binding, void *out_cmd) {
++    (void)binding;
++    auto &p = *static_cast<host::DenseHostPlane *>(plane);
++    auto *cmd = static_cast<::twist::fiber::HostNodeCommand *>(out_cmd);
++    switch (family) {
++    case KRT_OP_LINEAR:
++        *cmd = p.linear_command(tpl, node);
++        return;
++    case KRT_OP_ADD:
++        p.refuse_family(node, family);   // Add: 没有 descriptor 面
++        return;
++    case KRT_OP_CONCAT:
++        p.refuse_family(node, family);   // Concat: 没有 descriptor 面
++        return;
++    case KRT_OP_MAT_MUL:
++        p.refuse_family(node, family);   // MatMul: 没有 descriptor 面
++        return;
++    case KRT_OP_MUL:
++        p.refuse_family(node, family);   // Mul: 没有 descriptor 面
++        return;
++    case KRT_OP_POW:
++        p.refuse_family(node, family);   // Pow: 没有 descriptor 面
++        return;
++    case KRT_OP_RSQRT:
++        p.refuse_family(node, family);   // RSqrt: 没有 descriptor 面
++        return;
++    case KRT_OP_REDUCE_MEAN:
++        p.refuse_family(node, family);   // ReduceMean: 没有 descriptor 面
++        return;
++    case KRT_OP_SOFTMAX:
++        p.refuse_family(node, family);   // Softmax: 没有 descriptor 面
++        return;
++    case KRT_OP_SUB:
++        p.refuse_family(node, family);   // Sub: 没有 descriptor 面
++        return;
++    default:
++        p.refuse_family(node, family);
++    }
++}
++
++} // namespace twist::dense::families::mla
+diff --git a/deploy_policy/deepseek_mla/families/mla/mla_ops.h b/deploy_policy/deepseek_mla/families/mla/mla_ops.h
+new file mode 100644
+index 0000000..b111479
+--- /dev/null
++++ b/deploy_policy/deepseek_mla/families/mla/mla_ops.h
+@@ -0,0 +1,42 @@
++// mla/mla_ops.h — 该模型族的 op 闭包（GENERATED by pkgen bootstrap）。
++//
++// 闭包只做两件事：引用本部署默认集里的项（kSupportedOps[i]），或自带私有 opid。
++// 这里全是前者——规划表把这 10 个 ATen 目标都归到了公共域；私有那一格
++// （private_candidate）还没有 recipe，所以没有进闭包，见文件末尾。
++#pragma once
++
++#include <cstddef>
++
++#include <kruntime/krt_op_id64.h>
++#include <kruntime/krt_op_registry.h>
++
++#include "../../contracts/supported_ops.h"
++
++namespace twist::dense::families::mla {
++
++using ::twist::dense::deepseek_mla::kSupportedOps;
++using ::twist::dense::deepseek_mla::kSupportedOpCount;
++
++inline constexpr KrtOpId64 kMlaOps[] = {
++    kSupportedOps[0],   // Linear
++    kSupportedOps[1],   // Add
++    kSupportedOps[2],   // Concat
++    kSupportedOps[3],   // MatMul
++    kSupportedOps[4],   // Mul
++    kSupportedOps[5],   // Pow
++    kSupportedOps[6],   // RSqrt
++    kSupportedOps[7],   // ReduceMean
++    kSupportedOps[8],   // Softmax
++    kSupportedOps[9],   // Sub
++};
++inline constexpr std::size_t kMlaOpCount =
++    sizeof(kMlaOps) / sizeof(kMlaOps[0]);
++
++static_assert(kMlaOpCount == 10,
++              "the mla closure must name exactly the default op set");
++static_assert(krt_ops_unique(kMlaOps, kMlaOpCount),
++              "the mla closure declares each family once");
++static_assert(kMlaOpCount == kSupportedOpCount,
++              "closure and default set drifted apart");
++
++} // namespace twist::dense::families::mla
+diff --git a/deploy_policy/deepseek_mla/families/mla/mla_policy.h b/deploy_policy/deepseek_mla/families/mla/mla_policy.h
+new file mode 100644
+index 0000000..0a72c78
+--- /dev/null
++++ b/deploy_policy/deepseek_mla/families/mla/mla_policy.h
+@@ -0,0 +1,39 @@
++// mla/mla_policy.h — 该模型族的静态策略行（GENERATED by pkgen bootstrap）。
++//
++// 它是 families/family_policies.h 里的一行（模型族半边；attention 族那半边在
++// families/attention_policies.h，由 arch 表的 attn_kind 选）。
++//
++// call_sequence 现在是空的：图资产还没有生成（见 graphs/SEGMENTATION.md）。
++// 空序列不是「跑一遍就懂」，是「还没有拓扑」——装载期会因为没图而拒绝启动。
++#pragma once
++
++// 数据侧接口没有共享的家：本部署拿的是 families/attention_policy.h 的带指纹副本
++// （见 REGISTER.md 的债）。include 走相对路径是因为它就在本部署的 families/ 里；
++// 副本头里写着源文件 sha256，pkgen check-contract 能判出哪份旧了。
++#include "../attention_policy.h"
++#include "mla_ops.h"
++
++#include <cstdint>
++
++namespace twist::dense::families::mla {
++
++inline constexpr const char* kMlaClaims[] = {"MLA"};
++
++inline constexpr const char* kMlaCallSequence[] = {
++    // 图资产未生成：这里必须是真的 .graph 路径，加载器不会替你猜。
++};
++
++inline constexpr ::twist::dense::families::AttentionPolicy kPolicy = {
++    "mla",
++    kMlaClaims, sizeof(kMlaClaims) / sizeof(kMlaClaims[0]),
++    kMlaCallSequence, 0u,
++    kMlaOps, kMlaOpCount,
++    "families/mla/qualified.yaml",
++    ::twist::dense::families::kAttentionPolicyFlagNone,
++    0u,   // seat_head_dim: 0 = 任意
++};
++
++void mla_command(void* plane, std::uint32_t tpl, std::uint32_t node,
++                  std::uint32_t family, const void* binding, void* out_cmd);
++
++} // namespace twist::dense::families::mla
+diff --git a/deploy_policy/deepseek_mla/families/mla/qualified.yaml b/deploy_policy/deepseek_mla/families/mla/qualified.yaml
+new file mode 100644
+index 0000000..1c9c49a
+--- /dev/null
++++ b/deploy_policy/deepseek_mla/families/mla/qualified.yaml
+@@ -0,0 +1,3 @@
++# mla/qualified.yaml — 旧格式的合格模型清单（GENERATED）。
++# 族准入现在走声明式注册（registry.yaml）；本文件保留是因为策略行要点它的路径。
++qualified:
+diff --git a/deploy_policy/deepseek_mla/families/mla/registry.yaml b/deploy_policy/deepseek_mla/families/mla/registry.yaml
+new file mode 100644
+index 0000000..d175d44
+--- /dev/null
++++ b/deploy_policy/deepseek_mla/families/mla/registry.yaml
+@@ -0,0 +1,15 @@
++# mla/registry.yaml — 声明式注册片段（GENERATED by pkgen bootstrap）。
++# 由父 CMake 部署到 <build>/settings/registry/models.d/，与 models.yaml 合并。
++schema_version: 1
++policy: deepseek_mla
++
++models:
++  - id: mla
++    policy: deepseek_mla
++    family: mla
++    match:
++      architectures:
++        - MLA
++    plugin: default
++    graph: default
++    notes: "generated family row; graphs pending (see graphs/SEGMENTATION.md)"
+diff --git a/deploy_policy/deepseek_mla/plugin/attention_commands.cpp b/deploy_policy/deepseek_mla/plugin/attention_commands.cpp
+new file mode 100644
+index 0000000..4c7ffa0
+--- /dev/null
++++ b/deploy_policy/deepseek_mla/plugin/attention_commands.cpp
+@@ -0,0 +1,48 @@
++// deploy_policy/deepseek_mla/plugin/attention_commands.cpp 的 GENERATED 版本
++//（GENERATED by pkgen bootstrap）。
++//
++// 注册点的第二半：策略 → 处理函数。数据半边在 families/family_policies.h；
++// 这里没有的 policy 在命令期被拒绝，而不是被静默误解成别的族。
++#include <families/family_policies.h>
++
++#include <families/mla/mla_policy.h>
++
++#include <plugin/dense_host_plane.h>
++
++#include <cstdint>
++#include <stdexcept>
++#include <string>
++
++namespace twist::deepseek_mla::families {
++namespace {
++
++using CommandFn = void (*)(void *plane, std::uint32_t tpl, std::uint32_t node,
++                           std::uint32_t family, const void *binding, void *out_cmd);
++
++struct Entry {
++    const AttentionPolicy *policy;
++    CommandFn command;
++};
++
++const Entry kPolicies[] = {
++    {&mla::kPolicy, &mla::mla_command},
++};
++
++} // namespace
++
++void attention_build_command(const AttentionPolicy &policy,
++                       host::DenseHostPlane &plane,
++                       std::uint32_t tpl, std::uint32_t node,
++                       std::uint32_t family, const DenseNodeBinding *binding,
++                       void *out_cmd) {
++    for (const Entry &entry : kPolicies) {
++        if (entry.policy == &policy) {
++            entry.command(&plane, tpl, node, family, binding, out_cmd);
++            return;
++        }
++    }
++    throw std::runtime_error(std::string("deepseek_mla: no handler for policy '") +
++                             (policy.name != nullptr ? policy.name : "?") + "'");
++}
++
++} // namespace twist::dense::families
+diff --git a/deploy_policy/protein_fold/CMakeLists.txt b/deploy_policy/protein_fold/CMakeLists.txt
+new file mode 100644
+index 0000000..bedd379
+--- /dev/null
++++ b/deploy_policy/protein_fold/CMakeLists.txt
+@@ -0,0 +1,9 @@
++# deploy_policy/protein_fold/CMakeLists.txt — 本部署根的骨架（GENERATED）。
++#
++# 只装族：host 骨架（walker 接线、settings/registry 拷贝、cublasLt）没有生成。
++# 在它落地之前这里显式拒绝配置——半个链接的模块比配置失败难查得多。
++if(NOT TARGET twist_protein_fold_host)
++    message(FATAL_ERROR "protein_fold: host archive twist_protein_fold_host 不存在；族包先落地，骨架后接")
++endif()
++
++add_subdirectory(families)
+diff --git a/deploy_policy/protein_fold/contracts/supported_ops.h b/deploy_policy/protein_fold/contracts/supported_ops.h
+new file mode 100644
+index 0000000..6b4b51f
+--- /dev/null
++++ b/deploy_policy/protein_fold/contracts/supported_ops.h
+@@ -0,0 +1,93 @@
++// deploy_policy/protein_fold/contracts/supported_ops.h — 本部署的默认算子集。
++//
++// GENERATED by pkgen bootstrap. 两半的来源不同，改的时候别混：
++//   reuse      : twist 公共域名已经发过号，这里只是把它们列进本部署的默认集；
++//   new_public : 本部署要新增的公共域，号来自 patches/krt_op_registry.txt，
++//                那个补丁是人合并的（全局身份，不由生成器改）。
++//
++// 每个模型族只能引用 kSupportedOps[i] 或自带私有 opid（krt_make_private_op_id），
++// 不允许在自己的闭包里重写一次公共号。
++#pragma once
++
++#include <cstddef>
++
++#include <kruntime/krt_op_id64.h>
++#include <kruntime/krt_op_registry.h>
++
++namespace twist::dense::protein_fold {
++enum class KrtOpId : KrtOpId64 {
++    Linear = 0x0000000200000003,
++    Add = krt_make_op_id_v2(KRT_OP_ADD, KRT_NS_TWIST, KRT_DTYPE_BF16),
++    Clamp = krt_make_op_id_v2(KRT_OP_CLAMP, KRT_NS_TWIST, KRT_DTYPE_BF16),
++    Compare = krt_make_op_id_v2(KRT_OP_COMPARE, KRT_NS_TWIST, KRT_DTYPE_BF16),
++    Cos = krt_make_op_id_v2(KRT_OP_COS, KRT_NS_TWIST, KRT_DTYPE_BF16),
++    Cross = krt_make_op_id_v2(KRT_OP_CROSS, KRT_NS_TWIST, KRT_DTYPE_BF16),
++    Cumsum = krt_make_op_id_v2(KRT_OP_CUMSUM, KRT_NS_TWIST, KRT_DTYPE_BF16),
++    Div = krt_make_op_id_v2(KRT_OP_DIV, KRT_NS_TWIST, KRT_DTYPE_BF16),
++    Embedding = krt_make_op_id_v2(KRT_OP_EMBEDDING, KRT_NS_TWIST, KRT_DTYPE_BF16),
++    Erf = krt_make_op_id_v2(KRT_OP_ERF, KRT_NS_TWIST, KRT_DTYPE_BF16),
++    Gather = krt_make_op_id_v2(KRT_OP_GATHER, KRT_NS_TWIST, KRT_DTYPE_BF16),
++    LayerNorm = krt_make_op_id_v2(KRT_OP_LAYERNORM, KRT_NS_TWIST, KRT_DTYPE_BF16),
++    LogicalAnd = krt_make_op_id_v2(KRT_OP_LOGICAL_AND, KRT_NS_TWIST, KRT_DTYPE_BF16),
++    MaskedFill = krt_make_op_id_v2(KRT_OP_MASKED_FILL, KRT_NS_TWIST, KRT_DTYPE_BF16),
++    MatMul = krt_make_op_id_v2(KRT_OP_MAT_MUL, KRT_NS_TWIST, KRT_DTYPE_BF16),
++    Mul = krt_make_op_id_v2(KRT_OP_MUL, KRT_NS_TWIST, KRT_DTYPE_BF16),
++    Neg = krt_make_op_id_v2(KRT_OP_NEG, KRT_NS_TWIST, KRT_DTYPE_BF16),
++    Pow = krt_make_op_id_v2(KRT_OP_POW, KRT_NS_TWIST, KRT_DTYPE_BF16),
++    Reciprocal = krt_make_op_id_v2(KRT_OP_RECIPROCAL, KRT_NS_TWIST, KRT_DTYPE_BF16),
++    ReduceMax = krt_make_op_id_v2(KRT_OP_REDUCE_MAX, KRT_NS_TWIST, KRT_DTYPE_BF16),
++    ReduceSum = krt_make_op_id_v2(KRT_OP_REDUCE_SUM, KRT_NS_TWIST, KRT_DTYPE_BF16),
++    Relu = krt_make_op_id_v2(KRT_OP_RELU, KRT_NS_TWIST, KRT_DTYPE_BF16),
++    Rsub = krt_make_op_id_v2(KRT_OP_RSUB, KRT_NS_TWIST, KRT_DTYPE_BF16),
++    Sigmoid = krt_make_op_id_v2(KRT_OP_SIGMOID, KRT_NS_TWIST, KRT_DTYPE_BF16),
++    Sin = krt_make_op_id_v2(KRT_OP_SIN, KRT_NS_TWIST, KRT_DTYPE_BF16),
++    Softmax = krt_make_op_id_v2(KRT_OP_SOFTMAX, KRT_NS_TWIST, KRT_DTYPE_BF16),
++    Softplus = krt_make_op_id_v2(KRT_OP_SOFTPLUS, KRT_NS_TWIST, KRT_DTYPE_BF16),
++    Sqrt = krt_make_op_id_v2(KRT_OP_SQRT, KRT_NS_TWIST, KRT_DTYPE_BF16),
++    Sub = krt_make_op_id_v2(KRT_OP_SUB, KRT_NS_TWIST, KRT_DTYPE_BF16),
++    VectorNorm = krt_make_op_id_v2(KRT_OP_VECTOR_NORM, KRT_NS_TWIST, KRT_DTYPE_BF16),
++    Where = krt_make_op_id_v2(KRT_OP_WHERE, KRT_NS_TWIST, KRT_DTYPE_BF16),
++};
++
++inline constexpr KrtOpId64 kSupportedOps[] = {
++    static_cast<KrtOpId64>(KrtOpId::Linear),
++    static_cast<KrtOpId64>(KrtOpId::Add),
++    static_cast<KrtOpId64>(KrtOpId::Clamp),
++    static_cast<KrtOpId64>(KrtOpId::Compare),
++    static_cast<KrtOpId64>(KrtOpId::Cos),
++    static_cast<KrtOpId64>(KrtOpId::Cross),
++    static_cast<KrtOpId64>(KrtOpId::Cumsum),
++    static_cast<KrtOpId64>(KrtOpId::Div),
++    static_cast<KrtOpId64>(KrtOpId::Embedding),
++    static_cast<KrtOpId64>(KrtOpId::Erf),
++    static_cast<KrtOpId64>(KrtOpId::Gather),
++    static_cast<KrtOpId64>(KrtOpId::LayerNorm),
++    static_cast<KrtOpId64>(KrtOpId::LogicalAnd),
++    static_cast<KrtOpId64>(KrtOpId::MaskedFill),
++    static_cast<KrtOpId64>(KrtOpId::MatMul),
++    static_cast<KrtOpId64>(KrtOpId::Mul),
++    static_cast<KrtOpId64>(KrtOpId::Neg),
++    static_cast<KrtOpId64>(KrtOpId::Pow),
++    static_cast<KrtOpId64>(KrtOpId::Reciprocal),
++    static_cast<KrtOpId64>(KrtOpId::ReduceMax),
++    static_cast<KrtOpId64>(KrtOpId::ReduceSum),
++    static_cast<KrtOpId64>(KrtOpId::Relu),
++    static_cast<KrtOpId64>(KrtOpId::Rsub),
++    static_cast<KrtOpId64>(KrtOpId::Sigmoid),
++    static_cast<KrtOpId64>(KrtOpId::Sin),
++    static_cast<KrtOpId64>(KrtOpId::Softmax),
++    static_cast<KrtOpId64>(KrtOpId::Softplus),
++    static_cast<KrtOpId64>(KrtOpId::Sqrt),
++    static_cast<KrtOpId64>(KrtOpId::Sub),
++    static_cast<KrtOpId64>(KrtOpId::VectorNorm),
++    static_cast<KrtOpId64>(KrtOpId::Where),
++};
++inline constexpr std::size_t kSupportedOpCount =
++    sizeof(kSupportedOps) / sizeof(kSupportedOps[0]);
++
++static_assert(sizeof(kSupportedOps) / sizeof(kSupportedOps[0]) == kSupportedOpCount,
++              "kSupportedOps and kSupportedOpCount disagree");
++static_assert(krt_ops_unique(kSupportedOps, kSupportedOpCount),
++              "the default op set declares each family once");
++
++}  // namespace twist::dense::protein_fold
+diff --git a/deploy_policy/protein_fold/families/CMakeLists.txt b/deploy_policy/protein_fold/families/CMakeLists.txt
+new file mode 100644
+index 0000000..40101ae
+--- /dev/null
++++ b/deploy_policy/protein_fold/families/CMakeLists.txt
+@@ -0,0 +1,13 @@
++# deploy_policy/protein_fold/families/CMakeLists.txt — 族目录自动发现。
++#
++# 每个 families/<variant>/ 自带 CMakeLists.txt，把自己的 TU 追加进本部署的 host
++# archive。加一个族 = 加一个目录；本文件不点任何族名（GENERATED 同 dense_llm 口径）。
++file(GLOB _fam_dirs LIST_DIRECTORIES true CONFIGURE_DEPENDS
++    "${CMAKE_CURRENT_SOURCE_DIR}/*")
++foreach(_dir IN LISTS _fam_dirs)
++    if(NOT IS_DIRECTORY "${_dir}" OR NOT EXISTS "${_dir}/CMakeLists.txt")
++        continue()
++    endif()
++    get_filename_component(_name "${_dir}" NAME)
++    add_subdirectory("${_dir}" "${CMAKE_CURRENT_BINARY_DIR}/${_name}")
++endforeach()
+diff --git a/deploy_policy/protein_fold/families/attention_policy.h b/deploy_policy/protein_fold/families/attention_policy.h
+new file mode 100644
+index 0000000..72ea0fe
+--- /dev/null
++++ b/deploy_policy/protein_fold/families/attention_policy.h
+@@ -0,0 +1,121 @@
++// COPIED by pkgen from deploy_policy/dense_llm/families/attention_policy.h
++// source sha256 = fb89f440d9329a81c0735ef44f63fcdd7687a4d6fedbcc269ac0ec571af44ace
++// DEBT: two copies of the data-side interface exist. `pkgen check-contract`
++// compares this fingerprint with the source and fails on drift -- until the
++// interface gets a shared home (sdk or modules), this is the cheapest honest guard.
++
++// families/attention_policy.h — the data-side interface of a dense_llm
++// attention policy.
++//
++// A model-attention family lives in deploy_policy/dense_llm/families/<variant>/:
++// its graphs, its op closure (common ops ∪ its private opids), its qualified-model
++// list (qualified.yaml: `- fingerprint:` rows for trialed structures,
++// `- arch:` rows for whole architecture families) and its A-side
++// command handlers. The dense skeleton keeps only the family-neutral half
++// (geometry, layout, planes, walker wiring) and asks the active attention
++// policy for the family-specific pieces.
++//
++// There is ONE active attention policy per process (deployment_bind.h: ONE
++// ACTIVE BINDING at a time): the table is static data compiled into the DLL,
++// and select_attention_policy() pins the one a loaded checkpoint asked for.
++// No multiple DLLs.
++#pragma once
++
++#include <cstddef>
++#include <cstdint>
++
++#include <kruntime/krt_op_id64.h>
++
++namespace twist::dense {
++
++struct DenseNodeBinding;
++
++namespace host { class DenseHostPlane; }
++
++namespace families {
++
++// Explicit capabilities an attention policy declares. These are read by the
++// family-neutral skeleton (e.g. the weight-binding side) instead of guessing
++// from the shape of the op closure: closure contents may grow or shrink
++// without changing what the model needs.
++enum AttentionPolicyFlag : std::uint32_t {
++    kAttentionPolicyFlagNone      = 0u,
++    kAttentionPolicyNeedsQkNorm   = 1u << 0,  // reads per-head q/k norm slabs
++    // This policy's graphs serve MORE THAN ONE checkpoint, so the geometry each
++    // node reads cannot be assumed: every node whose descriptor reads a config
++    // fact must name it (`param <node> <fact>[,<fact>...]`), and load refuses a
++    // graph that leaves one out. A width-specific policy (head_dim_256) does NOT
++    // set this: it admits one geometry, so its graphs may stay silent.
++    kAttentionPolicyServesManyWidths = 1u << 1,
++};
++
++// One attention policy's static description. Strings and arrays have static
++// lifetime; none is owned or freed.
++struct AttentionPolicy {
++    const char*        name;            // directory under families/ (e.g. "gqa")
++    const char* const* claims;          // attn_kind names this policy answers
++    std::size_t        claim_count;
++    const char* const* call_sequence;   // graph paths, one per step, relative
++                                        // to the dense_llm asset root
++    std::size_t        call_count;
++    const KrtOpId64*   closure;         // common ops ∪ private opids
++    std::size_t        closure_count;
++    const char*        qualified_yaml;  // qualified-model list, relative to families root
++    std::uint32_t      flags;           // AttentionPolicyFlag bits
++    // Shape seat: the head_dim this row was written for, or 0 for "any".
++    //
++    // The number itself is NOT owned here. config.json -> facts -> DenseGeom
++    // stays the only solver, and DenseLinearBinding / the attention arms both
++    // read it through DenseGeom::qkv_w()/q_w()/head_dim. A row that pins a
++    // seat only *accepts* that number: verify_policy_seat() refuses a
++    // checkpoint deriving a different head_dim, so "route to another family"
++    // can never become a second, silent entrance for a shape.
++    std::uint32_t      seat_head_dim = 0u;
++};
++
++// The registered table (defined in families/attention_policies.h — one row
++// per policy).
++const AttentionPolicy* const* attention_policy_table(std::size_t& count) noexcept;
++
++// The active policy slot. Process-wide because a deployment DLL carries ONE
++// active binding; load_dense_model() pins the selected policy here before the
++// host plane reads its call sequence / closure.
++namespace detail {
++inline const AttentionPolicy*& active_slot() noexcept
++{
++    static const AttentionPolicy* slot = nullptr;
++    return slot;
++}
++} // namespace detail
++
++inline void select_attention_policy(const AttentionPolicy* p) noexcept
++{
++    detail::active_slot() = p;
++}
++
++inline const AttentionPolicy* active_attention_policy() noexcept
++{
++    if (detail::active_slot() != nullptr) return detail::active_slot();
++    std::size_t n = 0;
++    const AttentionPolicy* const* table = attention_policy_table(n);
++    return n > 0 ? table[0] : nullptr;
++}
++
++inline std::size_t active_call_count() noexcept
++{
++    const AttentionPolicy* p = active_attention_policy();
++    return p != nullptr ? p->call_count : 0;
++}
++
++// Build one node's host command by asking the policy's registered handler
++// (defined in plugin/attention_commands.cpp — it lives in the host archive
++// because the handler needs the concrete DenseHostPlane). Passing void* across
++// this seam keeps the data header free of the fiber/host type.
++void attention_build_command(const AttentionPolicy& policy,
++                       host::DenseHostPlane& plane,
++                       std::uint32_t tpl, std::uint32_t node,
++                       std::uint32_t family, const DenseNodeBinding* binding,
++                       void* out_cmd);
++
++} // namespace families
++} // namespace twist::dense
+diff --git a/deploy_policy/protein_fold/families/esmfold/CMakeLists.txt b/deploy_policy/protein_fold/families/esmfold/CMakeLists.txt
+new file mode 100644
+index 0000000..9876336
+--- /dev/null
++++ b/deploy_policy/protein_fold/families/esmfold/CMakeLists.txt
+@@ -0,0 +1,4 @@
++# deploy_policy/protein_fold/families/esmfold/CMakeLists.txt — 该族的 TU 追加
++# 进本部署的 host archive（GENERATED by pkgen bootstrap）。
++target_sources(twist_protein_fold_host PRIVATE
++    "${CMAKE_CURRENT_SOURCE_DIR}/esmfold_commands.cpp")
+diff --git a/deploy_policy/protein_fold/families/esmfold/esmfold_commands.cpp b/deploy_policy/protein_fold/families/esmfold/esmfold_commands.cpp
+new file mode 100644
+index 0000000..ca97652
+--- /dev/null
++++ b/deploy_policy/protein_fold/families/esmfold/esmfold_commands.cpp
+@@ -0,0 +1,120 @@
++// esmfold/esmfold_commands.cpp — 该族的 A 侧节点处理（GENERATED by pkgen bootstrap）。
++//
++// 唯一把图节点的 SDK family 变成一个 host command 的地方。骨架替它服务的那些族
++// 直接委派给 DenseHostPlane 的描述符构造；还没有 descriptor 面的族在命令期就
++// 拒绝——装载不是一次静默的错误答案（同 dense_llm 的 gpt_neox_commands.cpp 口径）。
++#include "esmfold_policy.h"
++
++#include <plugin/dense_host_plane.h>
++
++#include <kruntime/krt_op_registry.h>
++
++#include <string>
++
++namespace twist::dense::families::esmfold {
++
++void esmfold_command(void *plane, std::uint32_t tpl, std::uint32_t node,
++                      std::uint32_t family, const void *binding, void *out_cmd) {
++    (void)binding;
++    auto &p = *static_cast<host::DenseHostPlane *>(plane);
++    auto *cmd = static_cast<::twist::fiber::HostNodeCommand *>(out_cmd);
++    switch (family) {
++    case KRT_OP_LINEAR:
++        *cmd = p.linear_command(tpl, node);
++        return;
++    case KRT_OP_ADD:
++        p.refuse_family(node, family);   // Add: 没有 descriptor 面
++        return;
++    case KRT_OP_CLAMP:
++        p.refuse_family(node, family);   // Clamp: 没有 descriptor 面
++        return;
++    case KRT_OP_COMPARE:
++        p.refuse_family(node, family);   // Compare: 没有 descriptor 面
++        return;
++    case KRT_OP_COS:
++        p.refuse_family(node, family);   // Cos: 没有 descriptor 面
++        return;
++    case KRT_OP_CROSS:
++        p.refuse_family(node, family);   // Cross: 没有 descriptor 面
++        return;
++    case KRT_OP_CUMSUM:
++        p.refuse_family(node, family);   // Cumsum: 没有 descriptor 面
++        return;
++    case KRT_OP_DIV:
++        p.refuse_family(node, family);   // Div: 没有 descriptor 面
++        return;
++    case KRT_OP_EMBEDDING:
++        p.refuse_family(node, family);   // Embedding: 没有 descriptor 面
++        return;
++    case KRT_OP_ERF:
++        p.refuse_family(node, family);   // Erf: 没有 descriptor 面
++        return;
++    case KRT_OP_GATHER:
++        p.refuse_family(node, family);   // Gather: 没有 descriptor 面
++        return;
++    case KRT_OP_LAYERNORM:
++        p.refuse_family(node, family);   // LayerNorm: 没有 descriptor 面
++        return;
++    case KRT_OP_LOGICAL_AND:
++        p.refuse_family(node, family);   // LogicalAnd: 没有 descriptor 面
++        return;
++    case KRT_OP_MASKED_FILL:
++        p.refuse_family(node, family);   // MaskedFill: 没有 descriptor 面
++        return;
++    case KRT_OP_MAT_MUL:
++        p.refuse_family(node, family);   // MatMul: 没有 descriptor 面
++        return;
++    case KRT_OP_MUL:
++        p.refuse_family(node, family);   // Mul: 没有 descriptor 面
++        return;
++    case KRT_OP_NEG:
++        p.refuse_family(node, family);   // Neg: 没有 descriptor 面
++        return;
++    case KRT_OP_POW:
++        p.refuse_family(node, family);   // Pow: 没有 descriptor 面
++        return;
++    case KRT_OP_RECIPROCAL:
++        p.refuse_family(node, family);   // Reciprocal: 没有 descriptor 面
++        return;
++    case KRT_OP_REDUCE_MAX:
++        p.refuse_family(node, family);   // ReduceMax: 没有 descriptor 面
++        return;
++    case KRT_OP_REDUCE_SUM:
++        p.refuse_family(node, family);   // ReduceSum: 没有 descriptor 面
++        return;
++    case KRT_OP_RELU:
++        p.refuse_family(node, family);   // Relu: 没有 descriptor 面
++        return;
++    case KRT_OP_RSUB:
++        p.refuse_family(node, family);   // Rsub: 没有 descriptor 面
++        return;
++    case KRT_OP_SIGMOID:
++        p.refuse_family(node, family);   // Sigmoid: 没有 descriptor 面
++        return;
++    case KRT_OP_SIN:
++        p.refuse_family(node, family);   // Sin: 没有 descriptor 面
++        return;
++    case KRT_OP_SOFTMAX:
++        p.refuse_family(node, family);   // Softmax: 没有 descriptor 面
++        return;
++    case KRT_OP_SOFTPLUS:
++        p.refuse_family(node, family);   // Softplus: 没有 descriptor 面
++        return;
++    case KRT_OP_SQRT:
++        p.refuse_family(node, family);   // Sqrt: 没有 descriptor 面
++        return;
++    case KRT_OP_SUB:
++        p.refuse_family(node, family);   // Sub: 没有 descriptor 面
++        return;
++    case KRT_OP_VECTOR_NORM:
++        p.refuse_family(node, family);   // VectorNorm: 没有 descriptor 面
++        return;
++    case KRT_OP_WHERE:
++        p.refuse_family(node, family);   // Where: 没有 descriptor 面
++        return;
++    default:
++        p.refuse_family(node, family);
++    }
++}
++
++} // namespace twist::dense::families::esmfold
+diff --git a/deploy_policy/protein_fold/families/esmfold/esmfold_ops.h b/deploy_policy/protein_fold/families/esmfold/esmfold_ops.h
+new file mode 100644
+index 0000000..b95b173
+--- /dev/null
++++ b/deploy_policy/protein_fold/families/esmfold/esmfold_ops.h
+@@ -0,0 +1,67 @@
++// esmfold/esmfold_ops.h — 该模型族的 op 闭包（GENERATED by pkgen bootstrap）。
++//
++// 闭包只做两件事：引用本部署默认集里的项（kSupportedOps[i]），或自带私有 opid。
++// 这里全是前者——规划表把这 31 个 ATen 目标都归到了公共域；私有那一格
++// （private_candidate）还没有 recipe，所以没有进闭包，见文件末尾。
++#pragma once
++
++#include <cstddef>
++
++#include <kruntime/krt_op_id64.h>
++#include <kruntime/krt_op_registry.h>
++
++#include "../../contracts/supported_ops.h"
++
++namespace twist::dense::families::esmfold {
++
++using ::twist::dense::protein_fold::kSupportedOps;
++using ::twist::dense::protein_fold::kSupportedOpCount;
++
++inline constexpr KrtOpId64 kEsmfoldOps[] = {
++    kSupportedOps[0],   // Linear
++    kSupportedOps[1],   // Add
++    kSupportedOps[2],   // Clamp
++    kSupportedOps[3],   // Compare
++    kSupportedOps[4],   // Cos
++    kSupportedOps[5],   // Cross
++    kSupportedOps[6],   // Cumsum
++    kSupportedOps[7],   // Div
++    kSupportedOps[8],   // Embedding
++    kSupportedOps[9],   // Erf
++    kSupportedOps[10],   // Gather
++    kSupportedOps[11],   // LayerNorm
++    kSupportedOps[12],   // LogicalAnd
++    kSupportedOps[13],   // MaskedFill
++    kSupportedOps[14],   // MatMul
++    kSupportedOps[15],   // Mul
++    kSupportedOps[16],   // Neg
++    kSupportedOps[17],   // Pow
++    kSupportedOps[18],   // Reciprocal
++    kSupportedOps[19],   // ReduceMax
++    kSupportedOps[20],   // ReduceSum
++    kSupportedOps[21],   // Relu
++    kSupportedOps[22],   // Rsub
++    kSupportedOps[23],   // Sigmoid
++    kSupportedOps[24],   // Sin
++    kSupportedOps[25],   // Softmax
++    kSupportedOps[26],   // Softplus
++    kSupportedOps[27],   // Sqrt
++    kSupportedOps[28],   // Sub
++    kSupportedOps[29],   // VectorNorm
++    kSupportedOps[30],   // Where
++};
++inline constexpr std::size_t kEsmfoldOpCount =
++    sizeof(kEsmfoldOps) / sizeof(kEsmfoldOps[0]);
++
++static_assert(kEsmfoldOpCount == 31,
++              "the esmfold closure must name exactly the default op set");
++static_assert(krt_ops_unique(kEsmfoldOps, kEsmfoldOpCount),
++              "the esmfold closure declares each family once");
++static_assert(kEsmfoldOpCount == kSupportedOpCount,
++              "closure and default set drifted apart");
++
++// private_candidate 还没有 recipe，这里只留号不放进闭包：
++//   aten.einsum.default
++//   slot 从 0x100 起（同 dense_llm 的 qk_norm 前缀惯例），recipe 落地后再进闭包。
++
++} // namespace twist::dense::families::esmfold
+diff --git a/deploy_policy/protein_fold/families/esmfold/esmfold_policy.h b/deploy_policy/protein_fold/families/esmfold/esmfold_policy.h
+new file mode 100644
+index 0000000..12e2cb6
+--- /dev/null
++++ b/deploy_policy/protein_fold/families/esmfold/esmfold_policy.h
+@@ -0,0 +1,39 @@
++// esmfold/esmfold_policy.h — 该模型族的静态策略行（GENERATED by pkgen bootstrap）。
++//
++// 它是 families/family_policies.h 里的一行（模型族半边；attention 族那半边在
++// families/attention_policies.h，由 arch 表的 attn_kind 选）。
++//
++// call_sequence 现在是空的：图资产还没有生成（见 graphs/SEGMENTATION.md）。
++// 空序列不是「跑一遍就懂」，是「还没有拓扑」——装载期会因为没图而拒绝启动。
++#pragma once
++
++// 数据侧接口没有共享的家：本部署拿的是 families/attention_policy.h 的带指纹副本
++// （见 REGISTER.md 的债）。include 走相对路径是因为它就在本部署的 families/ 里；
++// 副本头里写着源文件 sha256，pkgen check-contract 能判出哪份旧了。
++#include "../attention_policy.h"
++#include "esmfold_ops.h"
++
++#include <cstdint>
++
++namespace twist::dense::families::esmfold {
++
++inline constexpr const char* kEsmfoldClaims[] = {"ESMFold"};
++
++inline constexpr const char* kEsmfoldCallSequence[] = {
++    // 图资产未生成：这里必须是真的 .graph 路径，加载器不会替你猜。
++};
++
++inline constexpr ::twist::dense::families::AttentionPolicy kPolicy = {
++    "esmfold",
++    kEsmfoldClaims, sizeof(kEsmfoldClaims) / sizeof(kEsmfoldClaims[0]),
++    kEsmfoldCallSequence, 0u,
++    kEsmfoldOps, kEsmfoldOpCount,
++    "families/esmfold/qualified.yaml",
++    ::twist::dense::families::kAttentionPolicyFlagNone,
++    0u,   // seat_head_dim: 0 = 任意
++};
++
++void esmfold_command(void* plane, std::uint32_t tpl, std::uint32_t node,
++                  std::uint32_t family, const void* binding, void* out_cmd);
++
++} // namespace twist::dense::families::esmfold
+diff --git a/deploy_policy/protein_fold/families/esmfold/graphs/SEGMENTATION.md b/deploy_policy/protein_fold/families/esmfold/graphs/SEGMENTATION.md
+new file mode 100644
+index 0000000..fc73d21
+--- /dev/null
++++ b/deploy_policy/protein_fold/families/esmfold/graphs/SEGMENTATION.md
+@@ -0,0 +1,27 @@
++# esmfold 图分段计划（未生成）
++
++图资产不是从清单表推出来的，是从导出的 ATen 图推出来的。当前状态：
++
++- `kPolicy.call_count == 0`：加载期会因为「没有图」而拒绝启动，而不是跑一半。
++- 缺口：0 个族号需要先合并 `patches/krt_op_registry.txt`，
++  否则这些 `KRT_OP_*` 名字在本部署里不存在。
++
++## 分段要解决的硬约束
++
++| 约束 | 数值 | 出处 |
++|---|---|---|
++| 单图节点上限 | 16 | `kernel/twist/graph_limits.h` KRT_DAG_MAX_NODES |
++| 单图边上限 | 16 | 同上 KRT_DAG_MAX_EDGES |
++| 每图模板数 | 2 | `kernel/twist/program_types.h` KRT_PROGRAM_MAX_TEMPLATES |
++
++ESMFold 的导出图有数千节点，所以它一个图装不下：`call_sequence` 必须是**一串**图，
++每个图 ≤16 节点、≤2 模板。这就把"生成族"变成了"生成分段"：先按块边界切
++（embedding / trunk ×N / IPA / structure module / heads），再在每个块内按 16 节点切，
++切点必须是张量生命周期的边界（跨段传递的只有 plane 槽，不是中间张量）。
++
++## 待办顺序
++
++1. 合并注册补丁，让上面那 0 个号真的存在；
++2. 写分段器（导出图 → 每段 ≤16 节点的 .graph 序列），产物用
++   `devtool/callgraph --check` 复核（DSL 是图的唯一前端，生成器不另立格式）；
++3. 段内节点绑到 `kSupportedOps[i]` 或私有 opid，`bind` 只写槽引用，不写形状。
+diff --git a/deploy_policy/protein_fold/families/esmfold/qualified.yaml b/deploy_policy/protein_fold/families/esmfold/qualified.yaml
+new file mode 100644
+index 0000000..12c6e15
+--- /dev/null
++++ b/deploy_policy/protein_fold/families/esmfold/qualified.yaml
+@@ -0,0 +1,3 @@
++# esmfold/qualified.yaml — 旧格式的合格模型清单（GENERATED）。
++# 族准入现在走声明式注册（registry.yaml）；本文件保留是因为策略行要点它的路径。
++qualified:
+diff --git a/deploy_policy/protein_fold/families/esmfold/registry.yaml b/deploy_policy/protein_fold/families/esmfold/registry.yaml
+new file mode 100644
+index 0000000..cdedab6
+--- /dev/null
++++ b/deploy_policy/protein_fold/families/esmfold/registry.yaml
+@@ -0,0 +1,15 @@
++# esmfold/registry.yaml — 声明式注册片段（GENERATED by pkgen bootstrap）。
++# 由父 CMake 部署到 <build>/settings/registry/models.d/，与 models.yaml 合并。
++schema_version: 1
++policy: protein_fold
++
++models:
++  - id: esmfold
++    policy: protein_fold
++    family: esmfold
++    match:
++      architectures:
++        - ESMFold
++    plugin: default
++    graph: default
++    notes: "generated family row; graphs pending (see graphs/SEGMENTATION.md)"
+diff --git a/deploy_policy/protein_fold/families/family_policies.h b/deploy_policy/protein_fold/families/family_policies.h
+new file mode 100644
+index 0000000..5bf569f
+--- /dev/null
++++ b/deploy_policy/protein_fold/families/family_policies.h
+@@ -0,0 +1,23 @@
++// deploy_policy/protein_fold/families/family_policies.h — 模型族策略表
++//（GENERATED by pkgen bootstrap）。
++//
++// 加一个族 = 加一个目录 + 这里一行；骨架不改。
++#pragma once
++
++#include <cstddef>
++
++#include "esmfold/esmfold_policy.h"
++
++namespace twist::protein_fold::families {
++
++inline const families::AttentionPolicy* const* family_policy_table(
++    std::size_t& count) noexcept
++{
++    static const families::AttentionPolicy* const kTable[] = {
++        &esmfold::kPolicy,
++    };
++    count = sizeof(kTable) / sizeof(kTable[0]);
++    return kTable;
++}
++
++} // namespace twist::dense::families
+diff --git a/deploy_policy/protein_fold/plugin/attention_commands.cpp b/deploy_policy/protein_fold/plugin/attention_commands.cpp
+new file mode 100644
+index 0000000..51f2d42
+--- /dev/null
++++ b/deploy_policy/protein_fold/plugin/attention_commands.cpp
+@@ -0,0 +1,48 @@
++// deploy_policy/protein_fold/plugin/attention_commands.cpp 的 GENERATED 版本
++//（GENERATED by pkgen bootstrap）。
++//
++// 注册点的第二半：策略 → 处理函数。数据半边在 families/family_policies.h；
++// 这里没有的 policy 在命令期被拒绝，而不是被静默误解成别的族。
++#include <families/family_policies.h>
++
++#include <families/esmfold/esmfold_policy.h>
++
++#include <plugin/dense_host_plane.h>
++
++#include <cstdint>
++#include <stdexcept>
++#include <string>
++
++namespace twist::protein_fold::families {
++namespace {
++
++using CommandFn = void (*)(void *plane, std::uint32_t tpl, std::uint32_t node,
++                           std::uint32_t family, const void *binding, void *out_cmd);
++
++struct Entry {
++    const AttentionPolicy *policy;
++    CommandFn command;
++};
++
++const Entry kPolicies[] = {
++    {&esmfold::kPolicy, &esmfold::esmfold_command},
++};
++
++} // namespace
++
++void attention_build_command(const AttentionPolicy &policy,
++                       host::DenseHostPlane &plane,
++                       std::uint32_t tpl, std::uint32_t node,
++                       std::uint32_t family, const DenseNodeBinding *binding,
++                       void *out_cmd) {
++    for (const Entry &entry : kPolicies) {
++        if (entry.policy == &policy) {
++            entry.command(&plane, tpl, node, family, binding, out_cmd);
++            return;
++        }
++    }
++    throw std::runtime_error(std::string("protein_fold: no handler for policy '") +
++                             (policy.name != nullptr ? policy.name : "?") + "'");
++}
++
++} // namespace twist::dense::families
+diff --git a/deploy_policy/vit/CMakeLists.txt b/deploy_policy/vit/CMakeLists.txt
+new file mode 100644
+index 0000000..02ce82a
+--- /dev/null
++++ b/deploy_policy/vit/CMakeLists.txt
+@@ -0,0 +1,9 @@
++# deploy_policy/vit/CMakeLists.txt — 本部署根的骨架（GENERATED）。
++#
++# 只装族：host 骨架（walker 接线、settings/registry 拷贝、cublasLt）没有生成。
++# 在它落地之前这里显式拒绝配置——半个链接的模块比配置失败难查得多。
++if(NOT TARGET twist_vit_host)
++    message(FATAL_ERROR "vit: host archive twist_vit_host 不存在；族包先落地，骨架后接")
++endif()
++
++add_subdirectory(families)
+diff --git a/deploy_policy/vit/contracts/supported_ops.h b/deploy_policy/vit/contracts/supported_ops.h
+new file mode 100644
+index 0000000..cdbc094
+--- /dev/null
++++ b/deploy_policy/vit/contracts/supported_ops.h
+@@ -0,0 +1,49 @@
++// deploy_policy/vit/contracts/supported_ops.h — 本部署的默认算子集。
++//
++// GENERATED by pkgen bootstrap. 两半的来源不同，改的时候别混：
++//   reuse      : twist 公共域名已经发过号，这里只是把它们列进本部署的默认集；
++//   new_public : 本部署要新增的公共域，号来自 patches/krt_op_registry.txt，
++//                那个补丁是人合并的（全局身份，不由生成器改）。
++//
++// 每个模型族只能引用 kSupportedOps[i] 或自带私有 opid（krt_make_private_op_id），
++// 不允许在自己的闭包里重写一次公共号。
++#pragma once
++
++#include <cstddef>
++
++#include <kruntime/krt_op_id64.h>
++#include <kruntime/krt_op_registry.h>
++
++namespace twist::dense::vit {
++enum class KrtOpId : KrtOpId64 {
++    Linear = 0x0000000200000003,
++    Add = krt_make_op_id_v2(KRT_OP_ADD, KRT_NS_TWIST, KRT_DTYPE_BF16),
++    Compare = krt_make_op_id_v2(KRT_OP_COMPARE, KRT_NS_TWIST, KRT_DTYPE_BF16),
++    Concat = krt_make_op_id_v2(KRT_OP_CONCAT, KRT_NS_TWIST, KRT_DTYPE_BF16),
++    Conv2d = krt_make_op_id_v2(KRT_OP_CONV2D, KRT_NS_TWIST, KRT_DTYPE_BF16),
++    GeluUnary = krt_make_op_id_v2(KRT_OP_GELU_UNARY, KRT_NS_TWIST, KRT_DTYPE_BF16),
++    LayerNorm = krt_make_op_id_v2(KRT_OP_LAYERNORM, KRT_NS_TWIST, KRT_DTYPE_BF16),
++    Sdpa = krt_make_op_id_v2(KRT_OP_SDPA, KRT_NS_TWIST, KRT_DTYPE_BF16),
++    Tanh = krt_make_op_id_v2(KRT_OP_TANH, KRT_NS_TWIST, KRT_DTYPE_BF16),
++};
++
++inline constexpr KrtOpId64 kSupportedOps[] = {
++    static_cast<KrtOpId64>(KrtOpId::Linear),
++    static_cast<KrtOpId64>(KrtOpId::Add),
++    static_cast<KrtOpId64>(KrtOpId::Compare),
++    static_cast<KrtOpId64>(KrtOpId::Concat),
++    static_cast<KrtOpId64>(KrtOpId::Conv2d),
++    static_cast<KrtOpId64>(KrtOpId::GeluUnary),
++    static_cast<KrtOpId64>(KrtOpId::LayerNorm),
++    static_cast<KrtOpId64>(KrtOpId::Sdpa),
++    static_cast<KrtOpId64>(KrtOpId::Tanh),
++};
++inline constexpr std::size_t kSupportedOpCount =
++    sizeof(kSupportedOps) / sizeof(kSupportedOps[0]);
++
++static_assert(sizeof(kSupportedOps) / sizeof(kSupportedOps[0]) == kSupportedOpCount,
++              "kSupportedOps and kSupportedOpCount disagree");
++static_assert(krt_ops_unique(kSupportedOps, kSupportedOpCount),
++              "the default op set declares each family once");
++
++}  // namespace twist::dense::vit
+diff --git a/deploy_policy/vit/families/CMakeLists.txt b/deploy_policy/vit/families/CMakeLists.txt
+new file mode 100644
+index 0000000..983b65c
+--- /dev/null
++++ b/deploy_policy/vit/families/CMakeLists.txt
+@@ -0,0 +1,13 @@
++# deploy_policy/vit/families/CMakeLists.txt — 族目录自动发现。
++#
++# 每个 families/<variant>/ 自带 CMakeLists.txt，把自己的 TU 追加进本部署的 host
++# archive。加一个族 = 加一个目录；本文件不点任何族名（GENERATED 同 dense_llm 口径）。
++file(GLOB _fam_dirs LIST_DIRECTORIES true CONFIGURE_DEPENDS
++    "${CMAKE_CURRENT_SOURCE_DIR}/*")
++foreach(_dir IN LISTS _fam_dirs)
++    if(NOT IS_DIRECTORY "${_dir}" OR NOT EXISTS "${_dir}/CMakeLists.txt")
++        continue()
++    endif()
++    get_filename_component(_name "${_dir}" NAME)
++    add_subdirectory("${_dir}" "${CMAKE_CURRENT_BINARY_DIR}/${_name}")
++endforeach()
+diff --git a/deploy_policy/vit/families/attention_policy.h b/deploy_policy/vit/families/attention_policy.h
+new file mode 100644
+index 0000000..72ea0fe
+--- /dev/null
++++ b/deploy_policy/vit/families/attention_policy.h
+@@ -0,0 +1,121 @@
++// COPIED by pkgen from deploy_policy/dense_llm/families/attention_policy.h
++// source sha256 = fb89f440d9329a81c0735ef44f63fcdd7687a4d6fedbcc269ac0ec571af44ace
++// DEBT: two copies of the data-side interface exist. `pkgen check-contract`
++// compares this fingerprint with the source and fails on drift -- until the
++// interface gets a shared home (sdk or modules), this is the cheapest honest guard.
++
++// families/attention_policy.h — the data-side interface of a dense_llm
++// attention policy.
++//
++// A model-attention family lives in deploy_policy/dense_llm/families/<variant>/:
++// its graphs, its op closure (common ops ∪ its private opids), its qualified-model
++// list (qualified.yaml: `- fingerprint:` rows for trialed structures,
++// `- arch:` rows for whole architecture families) and its A-side
++// command handlers. The dense skeleton keeps only the family-neutral half
++// (geometry, layout, planes, walker wiring) and asks the active attention
++// policy for the family-specific pieces.
++//
++// There is ONE active attention policy per process (deployment_bind.h: ONE
++// ACTIVE BINDING at a time): the table is static data compiled into the DLL,
++// and select_attention_policy() pins the one a loaded checkpoint asked for.
++// No multiple DLLs.
++#pragma once
++
++#include <cstddef>
++#include <cstdint>
++
++#include <kruntime/krt_op_id64.h>
++
++namespace twist::dense {
++
++struct DenseNodeBinding;
++
++namespace host { class DenseHostPlane; }
++
++namespace families {
++
++// Explicit capabilities an attention policy declares. These are read by the
++// family-neutral skeleton (e.g. the weight-binding side) instead of guessing
++// from the shape of the op closure: closure contents may grow or shrink
++// without changing what the model needs.
++enum AttentionPolicyFlag : std::uint32_t {
++    kAttentionPolicyFlagNone      = 0u,
++    kAttentionPolicyNeedsQkNorm   = 1u << 0,  // reads per-head q/k norm slabs
++    // This policy's graphs serve MORE THAN ONE checkpoint, so the geometry each
++    // node reads cannot be assumed: every node whose descriptor reads a config
++    // fact must name it (`param <node> <fact>[,<fact>...]`), and load refuses a
++    // graph that leaves one out. A width-specific policy (head_dim_256) does NOT
++    // set this: it admits one geometry, so its graphs may stay silent.
++    kAttentionPolicyServesManyWidths = 1u << 1,
++};
++
++// One attention policy's static description. Strings and arrays have static
++// lifetime; none is owned or freed.
++struct AttentionPolicy {
++    const char*        name;            // directory under families/ (e.g. "gqa")
++    const char* const* claims;          // attn_kind names this policy answers
++    std::size_t        claim_count;
++    const char* const* call_sequence;   // graph paths, one per step, relative
++                                        // to the dense_llm asset root
++    std::size_t        call_count;
++    const KrtOpId64*   closure;         // common ops ∪ private opids
++    std::size_t        closure_count;
++    const char*        qualified_yaml;  // qualified-model list, relative to families root
++    std::uint32_t      flags;           // AttentionPolicyFlag bits
++    // Shape seat: the head_dim this row was written for, or 0 for "any".
++    //
++    // The number itself is NOT owned here. config.json -> facts -> DenseGeom
++    // stays the only solver, and DenseLinearBinding / the attention arms both
++    // read it through DenseGeom::qkv_w()/q_w()/head_dim. A row that pins a
++    // seat only *accepts* that number: verify_policy_seat() refuses a
++    // checkpoint deriving a different head_dim, so "route to another family"
++    // can never become a second, silent entrance for a shape.
++    std::uint32_t      seat_head_dim = 0u;
++};
++
++// The registered table (defined in families/attention_policies.h — one row
++// per policy).
++const AttentionPolicy* const* attention_policy_table(std::size_t& count) noexcept;
++
++// The active policy slot. Process-wide because a deployment DLL carries ONE
++// active binding; load_dense_model() pins the selected policy here before the
++// host plane reads its call sequence / closure.
++namespace detail {
++inline const AttentionPolicy*& active_slot() noexcept
++{
++    static const AttentionPolicy* slot = nullptr;
++    return slot;
++}
++} // namespace detail
++
++inline void select_attention_policy(const AttentionPolicy* p) noexcept
++{
++    detail::active_slot() = p;
++}
++
++inline const AttentionPolicy* active_attention_policy() noexcept
++{
++    if (detail::active_slot() != nullptr) return detail::active_slot();
++    std::size_t n = 0;
++    const AttentionPolicy* const* table = attention_policy_table(n);
++    return n > 0 ? table[0] : nullptr;
++}
++
++inline std::size_t active_call_count() noexcept
++{
++    const AttentionPolicy* p = active_attention_policy();
++    return p != nullptr ? p->call_count : 0;
++}
++
++// Build one node's host command by asking the policy's registered handler
++// (defined in plugin/attention_commands.cpp — it lives in the host archive
++// because the handler needs the concrete DenseHostPlane). Passing void* across
++// this seam keeps the data header free of the fiber/host type.
++void attention_build_command(const AttentionPolicy& policy,
++                       host::DenseHostPlane& plane,
++                       std::uint32_t tpl, std::uint32_t node,
++                       std::uint32_t family, const DenseNodeBinding* binding,
++                       void* out_cmd);
++
++} // namespace families
++} // namespace twist::dense
+diff --git a/deploy_policy/vit/families/family_policies.h b/deploy_policy/vit/families/family_policies.h
+new file mode 100644
+index 0000000..de9b919
+--- /dev/null
++++ b/deploy_policy/vit/families/family_policies.h
+@@ -0,0 +1,23 @@
++// deploy_policy/vit/families/family_policies.h — 模型族策略表
++//（GENERATED by pkgen bootstrap）。
++//
++// 加一个族 = 加一个目录 + 这里一行；骨架不改。
++#pragma once
++
++#include <cstddef>
++
++#include "vit/vit_policy.h"
++
++namespace twist::vit::families {
++
++inline const families::AttentionPolicy* const* family_policy_table(
++    std::size_t& count) noexcept
++{
++    static const families::AttentionPolicy* const kTable[] = {
++        &vit::kPolicy,
++    };
++    count = sizeof(kTable) / sizeof(kTable[0]);
++    return kTable;
++}
++
++} // namespace twist::dense::families
+diff --git a/deploy_policy/vit/families/vit/CMakeLists.txt b/deploy_policy/vit/families/vit/CMakeLists.txt
+new file mode 100644
+index 0000000..f2f2d67
+--- /dev/null
++++ b/deploy_policy/vit/families/vit/CMakeLists.txt
+@@ -0,0 +1,4 @@
++# deploy_policy/vit/families/vit/CMakeLists.txt — 该族的 TU 追加
++# 进本部署的 host archive（GENERATED by pkgen bootstrap）。
++target_sources(twist_vit_host PRIVATE
++    "${CMAKE_CURRENT_SOURCE_DIR}/vit_commands.cpp")
+diff --git a/deploy_policy/vit/families/vit/graphs/SEGMENTATION.md b/deploy_policy/vit/families/vit/graphs/SEGMENTATION.md
+new file mode 100644
+index 0000000..606a3f3
+--- /dev/null
++++ b/deploy_policy/vit/families/vit/graphs/SEGMENTATION.md
+@@ -0,0 +1,27 @@
++# vit 图分段计划（未生成）
++
++图资产不是从清单表推出来的，是从导出的 ATen 图推出来的。当前状态：
++
++- `kPolicy.call_count == 0`：加载期会因为「没有图」而拒绝启动，而不是跑一半。
++- 缺口：0 个族号需要先合并 `patches/krt_op_registry.txt`，
++  否则这些 `KRT_OP_*` 名字在本部署里不存在。
++
++## 分段要解决的硬约束
++
++| 约束 | 数值 | 出处 |
++|---|---|---|
++| 单图节点上限 | 16 | `kernel/twist/graph_limits.h` KRT_DAG_MAX_NODES |
++| 单图边上限 | 16 | 同上 KRT_DAG_MAX_EDGES |
++| 每图模板数 | 2 | `kernel/twist/program_types.h` KRT_PROGRAM_MAX_TEMPLATES |
++
++ESMFold 的导出图有数千节点，所以它一个图装不下：`call_sequence` 必须是**一串**图，
++每个图 ≤16 节点、≤2 模板。这就把"生成族"变成了"生成分段"：先按块边界切
++（embedding / trunk ×N / IPA / structure module / heads），再在每个块内按 16 节点切，
++切点必须是张量生命周期的边界（跨段传递的只有 plane 槽，不是中间张量）。
++
++## 待办顺序
++
++1. 合并注册补丁，让上面那 0 个号真的存在；
++2. 写分段器（导出图 → 每段 ≤16 节点的 .graph 序列），产物用
++   `devtool/callgraph --check` 复核（DSL 是图的唯一前端，生成器不另立格式）；
++3. 段内节点绑到 `kSupportedOps[i]` 或私有 opid，`bind` 只写槽引用，不写形状。
+diff --git a/deploy_policy/vit/families/vit/qualified.yaml b/deploy_policy/vit/families/vit/qualified.yaml
+new file mode 100644
+index 0000000..c14e22d
+--- /dev/null
++++ b/deploy_policy/vit/families/vit/qualified.yaml
+@@ -0,0 +1,3 @@
++# vit/qualified.yaml — 旧格式的合格模型清单（GENERATED）。
++# 族准入现在走声明式注册（registry.yaml）；本文件保留是因为策略行要点它的路径。
++qualified:
+diff --git a/deploy_policy/vit/families/vit/registry.yaml b/deploy_policy/vit/families/vit/registry.yaml
+new file mode 100644
+index 0000000..ecf0dac
+--- /dev/null
++++ b/deploy_policy/vit/families/vit/registry.yaml
+@@ -0,0 +1,15 @@
++# vit/registry.yaml — 声明式注册片段（GENERATED by pkgen bootstrap）。
++# 由父 CMake 部署到 <build>/settings/registry/models.d/，与 models.yaml 合并。
++schema_version: 1
++policy: vit
++
++models:
++  - id: vit
++    policy: vit
++    family: vit
++    match:
++      architectures:
++        - ViT
++    plugin: default
++    graph: default
++    notes: "generated family row; graphs pending (see graphs/SEGMENTATION.md)"
+diff --git a/deploy_policy/vit/families/vit/vit_commands.cpp b/deploy_policy/vit/families/vit/vit_commands.cpp
+new file mode 100644
+index 0000000..3019495
+--- /dev/null
++++ b/deploy_policy/vit/families/vit/vit_commands.cpp
+@@ -0,0 +1,54 @@
++// vit/vit_commands.cpp — 该族的 A 侧节点处理（GENERATED by pkgen bootstrap）。
++//
++// 唯一把图节点的 SDK family 变成一个 host command 的地方。骨架替它服务的那些族
++// 直接委派给 DenseHostPlane 的描述符构造；还没有 descriptor 面的族在命令期就
++// 拒绝——装载不是一次静默的错误答案（同 dense_llm 的 gpt_neox_commands.cpp 口径）。
++#include "vit_policy.h"
++
++#include <plugin/dense_host_plane.h>
++
++#include <kruntime/krt_op_registry.h>
++
++#include <string>
++
++namespace twist::dense::families::vit {
++
++void vit_command(void *plane, std::uint32_t tpl, std::uint32_t node,
++                      std::uint32_t family, const void *binding, void *out_cmd) {
++    (void)binding;
++    auto &p = *static_cast<host::DenseHostPlane *>(plane);
++    auto *cmd = static_cast<::twist::fiber::HostNodeCommand *>(out_cmd);
++    switch (family) {
++    case KRT_OP_LINEAR:
++        *cmd = p.linear_command(tpl, node);
++        return;
++    case KRT_OP_ADD:
++        p.refuse_family(node, family);   // Add: 没有 descriptor 面
++        return;
++    case KRT_OP_COMPARE:
++        p.refuse_family(node, family);   // Compare: 没有 descriptor 面
++        return;
++    case KRT_OP_CONCAT:
++        p.refuse_family(node, family);   // Concat: 没有 descriptor 面
++        return;
++    case KRT_OP_CONV2D:
++        p.refuse_family(node, family);   // Conv2d: 没有 descriptor 面
++        return;
++    case KRT_OP_GELU_UNARY:
++        p.refuse_family(node, family);   // GeluUnary: 没有 descriptor 面
++        return;
++    case KRT_OP_LAYERNORM:
++        p.refuse_family(node, family);   // LayerNorm: 没有 descriptor 面
++        return;
++    case KRT_OP_SDPA:
++        p.refuse_family(node, family);   // Sdpa: 没有 descriptor 面
++        return;
++    case KRT_OP_TANH:
++        p.refuse_family(node, family);   // Tanh: 没有 descriptor 面
++        return;
++    default:
++        p.refuse_family(node, family);
++    }
++}
++
++} // namespace twist::dense::families::vit
+diff --git a/deploy_policy/vit/families/vit/vit_ops.h b/deploy_policy/vit/families/vit/vit_ops.h
+new file mode 100644
+index 0000000..58c03b3
+--- /dev/null
++++ b/deploy_policy/vit/families/vit/vit_ops.h
+@@ -0,0 +1,41 @@
++// vit/vit_ops.h — 该模型族的 op 闭包（GENERATED by pkgen bootstrap）。
++//
++// 闭包只做两件事：引用本部署默认集里的项（kSupportedOps[i]），或自带私有 opid。
++// 这里全是前者——规划表把这 9 个 ATen 目标都归到了公共域；私有那一格
++// （private_candidate）还没有 recipe，所以没有进闭包，见文件末尾。
++#pragma once
++
++#include <cstddef>
++
++#include <kruntime/krt_op_id64.h>
++#include <kruntime/krt_op_registry.h>
++
++#include "../../contracts/supported_ops.h"
++
++namespace twist::dense::families::vit {
++
++using ::twist::dense::vit::kSupportedOps;
++using ::twist::dense::vit::kSupportedOpCount;
++
++inline constexpr KrtOpId64 kVitOps[] = {
++    kSupportedOps[0],   // Linear
++    kSupportedOps[1],   // Add
++    kSupportedOps[2],   // Compare
++    kSupportedOps[3],   // Concat
++    kSupportedOps[4],   // Conv2d
++    kSupportedOps[5],   // GeluUnary
++    kSupportedOps[6],   // LayerNorm
++    kSupportedOps[7],   // Sdpa
++    kSupportedOps[8],   // Tanh
++};
++inline constexpr std::size_t kVitOpCount =
++    sizeof(kVitOps) / sizeof(kVitOps[0]);
++
++static_assert(kVitOpCount == 9,
++              "the vit closure must name exactly the default op set");
++static_assert(krt_ops_unique(kVitOps, kVitOpCount),
++              "the vit closure declares each family once");
++static_assert(kVitOpCount == kSupportedOpCount,
++              "closure and default set drifted apart");
++
++} // namespace twist::dense::families::vit
+diff --git a/deploy_policy/vit/families/vit/vit_policy.h b/deploy_policy/vit/families/vit/vit_policy.h
+new file mode 100644
+index 0000000..b4e89cf
+--- /dev/null
++++ b/deploy_policy/vit/families/vit/vit_policy.h
+@@ -0,0 +1,39 @@
++// vit/vit_policy.h — 该模型族的静态策略行（GENERATED by pkgen bootstrap）。
++//
++// 它是 families/family_policies.h 里的一行（模型族半边；attention 族那半边在
++// families/attention_policies.h，由 arch 表的 attn_kind 选）。
++//
++// call_sequence 现在是空的：图资产还没有生成（见 graphs/SEGMENTATION.md）。
++// 空序列不是「跑一遍就懂」，是「还没有拓扑」——装载期会因为没图而拒绝启动。
++#pragma once
++
++// 数据侧接口没有共享的家：本部署拿的是 families/attention_policy.h 的带指纹副本
++// （见 REGISTER.md 的债）。include 走相对路径是因为它就在本部署的 families/ 里；
++// 副本头里写着源文件 sha256，pkgen check-contract 能判出哪份旧了。
++#include "../attention_policy.h"
++#include "vit_ops.h"
++
++#include <cstdint>
++
++namespace twist::dense::families::vit {
++
++inline constexpr const char* kVitClaims[] = {"ViT"};
++
++inline constexpr const char* kVitCallSequence[] = {
++    // 图资产未生成：这里必须是真的 .graph 路径，加载器不会替你猜。
++};
++
++inline constexpr ::twist::dense::families::AttentionPolicy kPolicy = {
++    "vit",
++    kVitClaims, sizeof(kVitClaims) / sizeof(kVitClaims[0]),
++    kVitCallSequence, 0u,
++    kVitOps, kVitOpCount,
++    "families/vit/qualified.yaml",
++    ::twist::dense::families::kAttentionPolicyFlagNone,
++    0u,   // seat_head_dim: 0 = 任意
++};
++
++void vit_command(void* plane, std::uint32_t tpl, std::uint32_t node,
++                  std::uint32_t family, const void* binding, void* out_cmd);
++
++} // namespace twist::dense::families::vit
+diff --git a/deploy_policy/vit/plugin/attention_commands.cpp b/deploy_policy/vit/plugin/attention_commands.cpp
+new file mode 100644
+index 0000000..02cd940
+--- /dev/null
++++ b/deploy_policy/vit/plugin/attention_commands.cpp
+@@ -0,0 +1,48 @@
++// deploy_policy/vit/plugin/attention_commands.cpp 的 GENERATED 版本
++//（GENERATED by pkgen bootstrap）。
++//
++// 注册点的第二半：策略 → 处理函数。数据半边在 families/family_policies.h；
++// 这里没有的 policy 在命令期被拒绝，而不是被静默误解成别的族。
++#include <families/family_policies.h>
++
++#include <families/vit/vit_policy.h>
++
++#include <plugin/dense_host_plane.h>
++
++#include <cstdint>
++#include <stdexcept>
++#include <string>
++
++namespace twist::vit::families {
++namespace {
++
++using CommandFn = void (*)(void *plane, std::uint32_t tpl, std::uint32_t node,
++                           std::uint32_t family, const void *binding, void *out_cmd);
++
++struct Entry {
++    const AttentionPolicy *policy;
++    CommandFn command;
++};
++
++const Entry kPolicies[] = {
++    {&vit::kPolicy, &vit::vit_command},
++};
++
++} // namespace
++
++void attention_build_command(const AttentionPolicy &policy,
++                       host::DenseHostPlane &plane,
++                       std::uint32_t tpl, std::uint32_t node,
++                       std::uint32_t family, const DenseNodeBinding *binding,
++                       void *out_cmd) {
++    for (const Entry &entry : kPolicies) {
++        if (entry.policy == &policy) {
++            entry.command(&plane, tpl, node, family, binding, out_cmd);
++            return;
++        }
++    }
++    throw std::runtime_error(std::string("vit: no handler for policy '") +
++                             (policy.name != nullptr ? policy.name : "?") + "'");
++}
++
++} // namespace twist::dense::families
+diff --git a/kernel/test/CMakeLists.txt b/kernel/test/CMakeLists.txt
+index e0017f1..3e331e4 100644
+--- a/kernel/test/CMakeLists.txt
++++ b/kernel/test/CMakeLists.txt
+@@ -1057,3 +1057,19 @@ if(MSVC)
+     target_compile_options(twist_graph_param_rig PRIVATE /utf-8 /W4 /WX)
+ endif()
+ add_test(NAME twist_graph_param_rig COMMAND twist_graph_param_rig)
++
++# ── 三个模型自持部署同处一个 TU 的 rig ─────────────────────────────────────
++# host-only：纯头文件，不碰 CUDA、不碰 deployment 的 CMake（三个部署各自的
++# CMakeLists 在骨架落地前会显式拒绝配置，这条 rig 刻意绕开它们）。
++# 判据是 P1..P6 + 一条负向量 N1：三包各自发过一次 KrtOpId，改名之前任何
++# 「同时包含两包」的 TU 都撞名重定义——这条 rig 就是那个动作的绊线。
++add_executable(twist_model_families_rig
++    ${CMAKE_CURRENT_SOURCE_DIR}/model_families_rig.cpp)
++target_include_directories(twist_model_families_rig PRIVATE
++    ${CMAKE_CURRENT_SOURCE_DIR}/../../sdk/include
++    ${CMAKE_CURRENT_SOURCE_DIR}/../../deploy_policy)
++target_compile_features(twist_model_families_rig PRIVATE cxx_std_20)
++if(MSVC)
++    target_compile_options(twist_model_families_rig PRIVATE /utf-8 /W4 /WX)
++endif()
++add_test(NAME twist_model_families_rig COMMAND twist_model_families_rig)
+diff --git a/kernel/test/model_families_rig.cpp b/kernel/test/model_families_rig.cpp
+new file mode 100644
+index 0000000..04f2006
+--- /dev/null
++++ b/kernel/test/model_families_rig.cpp
+@@ -0,0 +1,213 @@
++// model_families_rig.cpp — the three model-owned deployments, in ONE
++// translation unit, on purpose.
++//
++// This rig exists for the thing a per-deployment build cannot see: the three
++// packs were emitted one at a time, each convinced it was the only deployment.
++// Their default op sets all lived in `twist::dense`, so any TU that included
++// two of them failed with a redefinition — and "include two of them" is exactly
++// what a release check has to do. The namespaces are per-deployment now
++// (`twist::dense::protein_fold` / `::vit` / `::deepseek_mla`); this rig is the
++// tripwire that keeps them apart.
++//
++// Judged facts (each one external to the code under test):
++//   P1  each closure holds exactly the number of families its plan declares,
++//       and every symbol it names resolves in sdk/include/kruntime/krt_op_registry.h
++//       (an unresolved name is a hard compile error, not a check);
++//   P2  no family twice inside one closure (`krt_ops_unique` per closure);
++//   P3  across the three closures an id never means two different families —
++//       the failure mode the ledger exists to prevent (Concat 65 + Clamp 65
++//       passes P2 and is still one id with two meanings);
++//   P4  a closure entry for a minted family is that symbol's registry number:
++//       closure index -> expected KRT_OP_* -> registry value, all three steps
++//       checked, so "the closure points at the wrong constant" cannot hide;
++//   P5  the three deployment ids are distinct and fit the domain byte;
++//   P6  no closure entry lives in a private domain — these three plans claimed
++//       `private_candidate: 0`, and this is where that claim is falsifiable.
++//
++// N1 is the negative vector for P3: Linear really IS the same id in all three
++// closures. A check written as "the sets are disjoint" would call that a
++// collision, so P3 is written as (id -> family) instead.
++
++#include <cstdint>
++#include <cstdio>
++#include <string_view>
++
++#include <kruntime/krt_op_registry.h>
++
++#include <protein_fold/contracts/supported_ops.h>
++#include <protein_fold/families/esmfold/esmfold_ops.h>
++#include <vit/contracts/supported_ops.h>
++#include <vit/families/vit/vit_ops.h>
++#include <deepseek_mla/contracts/supported_ops.h>
++#include <deepseek_mla/families/mla/mla_ops.h>
++
++namespace {
++
++namespace pf   = twist::dense::protein_fold;
++namespace vit  = twist::dense::vit;
++namespace mla  = twist::dense::deepseek_mla;
++
++int failures = 0;
++
++void check(bool ok, std::string_view what)
++{
++    std::printf("%s  %.*s\n", ok ? "[ok]  " : "[FAIL]", (int)what.size(), what.data());
++    if (!ok) ++failures;
++}
++
++constexpr std::size_t kN = pf::kSupportedOpCount + vit::kSupportedOpCount +
++                           mla::kSupportedOpCount;
++
++struct Row {
++    KrtOpId64        id;
++    std::string_view family;
++    std::string_view deployment;
++};
++
++// One row per closure entry, in closure order. Written out by hand rather than
++// folded by macro so a reader can tell which closure a row came from.
++constexpr Row kRows[] = {
++    // protein_fold (ESMFold): 31 ATen targets, all public-domain by plan
++    {pf::kSupportedOps[0],  "Linear",      "protein_fold"},
++    {pf::kSupportedOps[1],  "Add",         "protein_fold"},
++    {pf::kSupportedOps[2],  "Clamp",       "protein_fold"},
++    {pf::kSupportedOps[3],  "Compare",     "protein_fold"},
++    {pf::kSupportedOps[4],  "Cos",         "protein_fold"},
++    {pf::kSupportedOps[5],  "Cross",       "protein_fold"},
++    {pf::kSupportedOps[6],  "Cumsum",      "protein_fold"},
++    {pf::kSupportedOps[7],  "Div",         "protein_fold"},
++    {pf::kSupportedOps[8],  "Embedding",   "protein_fold"},
++    {pf::kSupportedOps[9],  "Erf",         "protein_fold"},
++    {pf::kSupportedOps[10], "Gather",      "protein_fold"},
++    {pf::kSupportedOps[11], "LayerNorm",   "protein_fold"},
++    {pf::kSupportedOps[12], "LogicalAnd",  "protein_fold"},
++    {pf::kSupportedOps[13], "MaskedFill",  "protein_fold"},
++    {pf::kSupportedOps[14], "MatMul",      "protein_fold"},
++    {pf::kSupportedOps[15], "Mul",         "protein_fold"},
++    {pf::kSupportedOps[16], "Neg",         "protein_fold"},
++    {pf::kSupportedOps[17], "Pow",         "protein_fold"},
++    {pf::kSupportedOps[18], "Reciprocal",  "protein_fold"},
++    {pf::kSupportedOps[19], "ReduceMax",   "protein_fold"},
++    {pf::kSupportedOps[20], "ReduceSum",   "protein_fold"},
++    {pf::kSupportedOps[21], "Relu",        "protein_fold"},
++    {pf::kSupportedOps[22], "Rsub",        "protein_fold"},
++    {pf::kSupportedOps[23], "Sigmoid",     "protein_fold"},
++    {pf::kSupportedOps[24], "Sin",         "protein_fold"},
++    {pf::kSupportedOps[25], "Softmax",     "protein_fold"},
++    {pf::kSupportedOps[26], "Softplus",    "protein_fold"},
++    {pf::kSupportedOps[27], "Sqrt",        "protein_fold"},
++    {pf::kSupportedOps[28], "Sub",         "protein_fold"},
++    {pf::kSupportedOps[29], "VectorNorm",  "protein_fold"},
++    {pf::kSupportedOps[30], "Where",       "protein_fold"},
++    // vit: patch conv + SDPA, three of them minted here
++    {vit::kSupportedOps[0], "Linear",      "vit"},
++    {vit::kSupportedOps[1], "Add",         "vit"},
++    {vit::kSupportedOps[2], "Compare",     "vit"},
++    {vit::kSupportedOps[3], "Concat",      "vit"},
++    {vit::kSupportedOps[4], "Conv2d",      "vit"},
++    {vit::kSupportedOps[5], "GeluUnary",   "vit"},
++    {vit::kSupportedOps[6], "LayerNorm",   "vit"},
++    {vit::kSupportedOps[7], "Sdpa",        "vit"},
++    {vit::kSupportedOps[8], "Tanh",        "vit"},
++    // deepseek_mla: the ATen targets only. The KV face of this deployment is not
++    // here on purpose — it is the runtime's FusedMlaKvWrite obligation, stated in
++    // the policy, not an op the model's graph gets to reach for.
++    {mla::kSupportedOps[0], "Linear",     "deepseek_mla"},
++    {mla::kSupportedOps[1], "Add",        "deepseek_mla"},
++    {mla::kSupportedOps[2], "Concat",     "deepseek_mla"},
++    {mla::kSupportedOps[3], "MatMul",     "deepseek_mla"},
++    {mla::kSupportedOps[4], "Mul",        "deepseek_mla"},
++    {mla::kSupportedOps[5], "Pow",        "deepseek_mla"},
++    {mla::kSupportedOps[6], "RSqrt",      "deepseek_mla"},
++    {mla::kSupportedOps[7], "ReduceMean", "deepseek_mla"},
++    {mla::kSupportedOps[8], "Softmax",    "deepseek_mla"},
++    {mla::kSupportedOps[9], "Sub",        "deepseek_mla"},
++};
++
++static_assert(sizeof(kRows) / sizeof(kRows[0]) == kN,
++              "the row table and the three closures disagree in size");
++
++// P3: (id -> family) has to be a function, not a relation.
++constexpr bool id_names_one_family()
++{
++    for (std::size_t i = 0; i < kN; ++i)
++        for (std::size_t j = i + 1; j < kN; ++j)
++            if (kRows[i].id == kRows[j].id && kRows[i].family != kRows[j].family)
++                return false;
++    return true;
++}
++
++// P6: every entry is domain 0 (public). A private id here would mean a plan
++// silently minted a private op while claiming private_candidate: 0.
++constexpr bool all_public()
++{
++    for (const Row& r : kRows)
++        if (krt_op_domain(r.id) != 0) return false;
++    return true;
++}
++
++// P4: closure index -> expected symbol -> registry number. The middle step is
++// the point: an entry that points at the wrong constant of the right number of
++// bits still fails here.
++template <typename Id>
++constexpr bool entry_is(KrtOpId64 got, Id want)
++{
++    return krt_op_family(got) == static_cast<std::uint32_t>(want);
++}
++
++} // namespace
++
++int main()
++{
++    // ── P1 ──
++    check(pf::kSupportedOpCount == 31,  "P1 protein_fold default set holds 31 families");
++    check(vit::kSupportedOpCount == 9,  "P1 vit default set holds 9 families");
++    check(mla::kSupportedOpCount == 10, "P1 deepseek_mla default set holds 10 families");
++
++    // ── P2 ──
++    check(krt_ops_unique(pf::kSupportedOps, pf::kSupportedOpCount),
++          "P2 protein_fold names each family once");
++    check(krt_ops_unique(vit::kSupportedOps, vit::kSupportedOpCount),
++          "P2 vit names each family once");
++    check(krt_ops_unique(mla::kSupportedOps, mla::kSupportedOpCount),
++          "P2 deepseek_mla names each family once");
++
++    // ── P3 ──
++    check(id_names_one_family(), "P3 an id shared by two closures names one family");
++
++    // ── N1 ── (the negative of the tempting-but-wrong "sets are disjoint")
++    check(pf::kSupportedOps[0] == vit::kSupportedOps[0] &&
++          vit::kSupportedOps[0] == mla::kSupportedOps[0] &&
++          krt_op_family(pf::kSupportedOps[0]) == static_cast<std::uint32_t>(KRT_OP_LINEAR),
++          "N1 Linear is one id across all three closures (sharing is not a collision)");
++
++    // ── P4 ── (three representative minted families per deployment)
++    check(entry_is(pf::kSupportedOps[1],  KRT_OP_ADD),
++          "P4 protein_fold entry 1 is registry KRT_OP_ADD");
++    check(entry_is(pf::kSupportedOps[30], KRT_OP_WHERE),
++          "P4 protein_fold entry 30 is registry KRT_OP_WHERE");
++    check(entry_is(vit::kSupportedOps[4], KRT_OP_CONV2D),
++          "P4 vit entry 4 is registry KRT_OP_CONV2D");
++    check(entry_is(vit::kSupportedOps[7], KRT_OP_SDPA),
++          "P4 vit entry 7 is registry KRT_OP_SDPA");
++    check(entry_is(mla::kSupportedOps[7], KRT_OP_REDUCE_MEAN),
++          "P4 deepseek_mla entry 7 is registry KRT_OP_REDUCE_MEAN");
++    check(entry_is(mla::kSupportedOps[3], KRT_OP_MAT_MUL),
++          "P4 deepseek_mla entry 3 is registry KRT_OP_MAT_MUL");
++    check(KRT_OP_ADD == 44 && KRT_OP_WHERE == 78,
++          "P4 the minted band is the contiguous tail 44..78");
++
++    // ── P5 ──
++    check(KRT_DEP_PROTEIN_FOLD != KRT_DEP_VIT &&
++          KRT_DEP_VIT != KRT_DEP_DEEPSEEK_MLA &&
++          KRT_DEP_PROTEIN_FOLD != KRT_DEP_DEEPSEEK_MLA,
++          "P5 the three deployment ids are distinct");
++    check(KRT_DEP_DEEPSEEK_MLA <= krt_OpDomainMask,
++          "P5 the highest deployment id fits the opid domain byte");
++
++    // ── P6 ──
++    check(all_public(), "P6 every closure entry sits in the public domain");
++
++    std::printf("model families rig: %s\n", failures == 0 ? "PASS" : "FAIL");
++    return failures == 0 ? 0 : 1;
++}
+diff --git a/sdk/include/kruntime/krt_op_registry.h b/sdk/include/kruntime/krt_op_registry.h
+index 559af4d..2e226c6 100644
+--- a/sdk/include/kruntime/krt_op_registry.h
++++ b/sdk/include/kruntime/krt_op_registry.h
+@@ -72,12 +72,19 @@ enum KrtDeploymentId : uint32_t {
+     KRT_DEP_DENSE_LLM = 2,   // Qwen2.5 dense decoder family
+     KRT_DEP_WAVETABLE = 3,   // 合成音频（private ops: synth/gain/rms）
+     KRT_DEP_VULKAN_POLICY = 4, // Vulkan 渲染策略的私有 OPS 域
++    // 三个「模型自持算子通行证」的部署（2026-12-29）：它们不搬 dense_llm 的族，
++    // 只带自己的族目录与默认算子集。域号同时是私有 opid 的域字节，故三者必须
++    // 不同号——它们的私有域彼此不可见。
++    KRT_DEP_PROTEIN_FOLD = 5,  // ESMFold：trunk + folding trunk 的 31 目标闭包
++    KRT_DEP_VIT          = 6,  // ViT/CLIP 视觉塔：patch conv + SDPA
++    KRT_DEP_DEEPSEEK_MLA = 7,  // DeepSeek-V3/V4 MLA：latent KV，只有 FusedMlaKvWrite 可写
+     // 新部署一行一个号，永不回收
+ };
+ 
+ static_assert(KRT_DEP_VULKAN_POLICY == 4, "Vulkan deployment issuance baseline");
++static_assert(KRT_DEP_DEEPSEEK_MLA == 7, "model-family deployment issuance baseline");
+ // 域字节只有 8 位。新增部署后把本条换成新的最后一项。
+-static_assert(KRT_DEP_VULKAN_POLICY <= krt_OpDomainMask,
++static_assert(KRT_DEP_DEEPSEEK_MLA <= krt_OpDomainMask,
+               "deployment_id must fit the opid domain byte (8 bits)");
+ 
+ // model id table: 模型一行一个号，永不回收。
+@@ -238,6 +245,65 @@ enum KrtOpSemantic : uint32_t {
+     // 对该 op 仍然按「无 descriptor 面」在 command 期拒绝，不静默。
+     KRT_OP_GELU_UNARY,              // 43: out = gelu(x)（erf-exact unary）
+ 
++    // ── append（2026-12-29）：三个模型族首次把公共域撑到通用张量面 ──
++    //
++    // 发号依据沿用 T1.b / add_bias 41 / gelu_unary 43 的先例：**首次成为
++    // SdkInvocation 消费方的语义家族即 append 发号**，号锚语义家族、不锚树位，
++    // 也不锚"有没有实现"。35 条按 twist 表的尾号顺序连续发（44..78），
++    // 中间不挖空位——空位留给"以后再说"就会变成两个发号者各占一格的老坑。
++    //
++    // 号先于面，和三处说清楚（不然这批号看着像白拿的）：
++    //   1) 这 35 个 op **没有 descriptor 面、没有 kernel**。deploy_policy 侧
++    //      的 host plane 对它们按「无 descriptor 面」在 command 期拒绝并点名，
++    //      不静默跳过（同 gelu_unary 43 的裁定）。
++    //   2) 图资产也没有：三份部署只落了族目录与默认算子集，graph_*.graph 是
++    //      空位（各族 graphs/SEGMENTATION.md 写明该切几段、切不动的是哪几格）。
++    //      所以这批号目前只被 kSupportedOps 闭包引用，不被任何可运行图消费。
++    //   3) 谁也不能"顺手"把它们当成已有能力——闭包里有号 ≠ 跑得起来。
++    //
++    // 与既有号的边界（别把两个函数当一个实现）：
++    //   RELU 66    ≠ RELU2 29（平方 ReLU）
++    //   SOFTMAX 72 ≠ SOFTMAX_WITH_TEMPERATURE 33（带温度、online、cache 面）
++    //   REDUCE_MEAN 64 / RSQRT 67 是 LayerNorm / RMSNorm 的**非融合**单点面，
++    //     与 FUSED_ADD_RMSNORM 3 / LAYERNORM 25 不是同一张图节点。
++    //   SDPA 69 是"无 KV cache 面的整块 attention"（ViT 一次算完）；带 cache
++    //     的 decode/prefill 仍走 ATTENTION_CORE 6 / FUSED_ROPE_QK_COPY 20。
++
++    KRT_OP_ADD = 44,  // a + b 逐元素（残差、attention mask 加法）（Add，protein_fold）
++    KRT_OP_CLAMP = 45,  // 逐元素夹取（trunk 的 clip）（Clamp，protein_fold）
++    KRT_OP_COMPARE = 46,  // 逐元素比较出布尔掩码（triangle 掩码构造）（Compare，protein_fold）
++    KRT_OP_CONCAT = 47,  // 沿轴拼接（qkv 打包、通道拼接）（Concat，vit）
++    KRT_OP_CONV2D = 48,  // 二维卷积（ViT patch embedding 的唯一卷积）（Conv2d，vit）
++    KRT_OP_COS = 49,  // 逐元素余弦（三角位置编码）（Cos，protein_fold）
++    KRT_OP_CROSS = 50,  // 三维向量叉积（IPA 的框架构造）（Cross，protein_fold）
++    KRT_OP_CUMSUM = 51,  // 沿轴前缀和（attention bias 累积）（Cumsum，protein_fold）
++    KRT_OP_DIV = 52,  // 逐元素除法（Div，protein_fold）
++    KRT_OP_EMBEDDING = 53,  // token embedding 查表（Embedding，protein_fold）
++    KRT_OP_ERF = 54,  // 误差函数（GeGLU/GELU erf-exact 的单点面）（Erf，protein_fold）
++    KRT_OP_GATHER = 55,  // 按索引取行（残基对索引）（Gather，protein_fold）
++    KRT_OP_LOGICAL_AND = 56,  // 布尔与（掩码合成）（LogicalAnd，protein_fold）
++    KRT_OP_MASKED_FILL = 57,  // 按掩码填充常数（attention 屏蔽）（MaskedFill，protein_fold）
++    KRT_OP_MAT_MUL = 58,  // 一般矩阵乘（非 linear 面的成对残基乘）（MatMul，protein_fold）
++    KRT_OP_MUL = 59,  // 逐元素乘（Mul，protein_fold）
++    KRT_OP_NEG = 60,  // 逐元素取负（Neg，protein_fold）
++    KRT_OP_POW = 61,  // 逐元素幂（含 sqrt 的整数幂形态）（Pow，protein_fold）
++    KRT_OP_RECIPROCAL = 62,  // 逐元素取倒数（Reciprocal，protein_fold）
++    KRT_OP_REDUCE_MAX = 63,  // 沿轴最大值（ReduceMax，protein_fold）
++    KRT_OP_REDUCE_MEAN = 64,  // 沿轴均值（LayerNorm 的非融合形态）（ReduceMean，deepseek_mla）
++    KRT_OP_REDUCE_SUM = 65,  // 沿轴求和（ReduceSum，protein_fold）
++    KRT_OP_RELU = 66,  // 逐元素 ReLU（distinct from RELU2=29）（Relu，protein_fold）
++    KRT_OP_RSQRT = 67,  // 逐元素 1/sqrt（RMSNorm 非融合形态）（RSqrt，deepseek_mla）
++    KRT_OP_RSUB = 68,  // 反向减（常数 - x）（Rsub，protein_fold）
++    KRT_OP_SDPA = 69,  // 缩放点积注意力（ViT 的整块 attention，无 KV cache 面）（Sdpa，vit）
++    KRT_OP_SIGMOID = 70,  // 逐元素 sigmoid（Sigmoid，protein_fold）
++    KRT_OP_SIN = 71,  // 逐元素正弦（三角位置编码）（Sin，protein_fold）
++    KRT_OP_SOFTMAX = 72,  // 沿轴 softmax（无温度、无 cache 面）（Softmax，protein_fold）
++    KRT_OP_SOFTPLUS = 73,  // 逐元素 softplus（Softplus，protein_fold）
++    KRT_OP_SQRT = 74,  // 逐元素开方（Sqrt，protein_fold）
++    KRT_OP_SUB = 75,  // 逐元素减（Sub，protein_fold）
++    KRT_OP_TANH = 76,  // 逐元素 tanh（GELU tanh 近似、注意力温度）（Tanh，vit）
++    KRT_OP_VECTOR_NORM = 77,  // 沿轴向量范数（IPA 的归一化）（VectorNorm，protein_fold）
++    KRT_OP_WHERE = 78,  // 三元选择（掩码选择）（Where，protein_fold）
+     // 未来 Ex append 到此
+ };
+ 
+-- 
+2.34.1
+

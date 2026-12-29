@@ -13,7 +13,7 @@
 deployment: deepseek_mla
 deployment_symbol: KRT_DEP_DEEPSEEK_MLA
 deployment_id: 7            # after KRT_DEP_VIT = 6
-family_number_base: 97      # 账本 next
+family_number_base: 44      # twist registry tail+1（尾号读取，不手写理想值）
 dtype: BF16
 arch: MLA
 source_report: out/deepseek_mla_discovery_report.json

@@ -15,6 +15,9 @@
 
 #include GATE_OPS_HEADER
 #include "fiber/graph_loader.h"
+// A graph that declares config facts (dense_llm's 0006 param lines) is only
+// parseable through the overload that carries the deployment's vocabulary.
+#include "families/callgraph_params.h"
 
 namespace {
 
@@ -62,11 +65,13 @@ int main(int argc, char** argv) {
     bool ok;
     if (mode == "parse-public") {
         ok = twist::fiber::GraphLoaderParse(argv[2], twist::dense::kSupportedOps,
-                                            twist::dense::kSupportedOpCount, g, err);
+                                            twist::dense::kSupportedOpCount,
+                                            twist::dense::families::params::table(), g, err);
     } else {
         ok = twist::fiber::GraphLoaderParse(
             argv[2], twist::dense::families::GATE_NS::GATE_OPS,
-            twist::dense::families::GATE_NS::GATE_COUNT, g, err);
+            twist::dense::families::GATE_NS::GATE_COUNT,
+            twist::dense::families::params::table(), g, err);
     }
     if (!ok) {
         std::printf("ERR %s\n", err.c_str());

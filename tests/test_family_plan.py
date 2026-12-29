@@ -67,10 +67,23 @@ def test_double_classification_is_rejected(plan, inventory):
 
 
 def test_family_numbers_are_unique_and_off_the_registry(plan, profile):
-    fams = plan.families()
+    """Numbers are unique, and never collide with an id twist already issued.
+
+    Two acceptable shapes for a family: it is already in twist's registry (then
+    its number IS the registry number), or it is not yet (then it must sit above
+    the registry's tail, where append puts it). A number that is neither is a
+    second issuer having taken a slot twist owns.
+    """
+    from pkgen.op_ledger import base_from_registry
+    base = base_from_registry(TWIST)
+    fams = plan.families(profile)
     numbers = [f.number for f in fams]
     assert len(set(numbers)) == len(numbers)
-    assert min(numbers) > max(profile.families.values())
+    for f in fams:
+        if f.registry in profile.families:
+            assert f.number == profile.families[f.registry], f.registry
+        else:
+            assert f.number >= base, f"{f.registry}={f.number} is inside twist's issued range"
     assert len({f.registry for f in fams}) == len(fams)
     assert registry_name("LayerNorm") == "KRT_OP_LAYER_NORM"
     assert registry_name("MatMul") == "KRT_OP_MAT_MUL"
