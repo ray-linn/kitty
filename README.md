@@ -153,3 +153,29 @@ cd twist && git am ../private_kernel_gen/twist_patches/*.patch
 
 `tests/test_twist_seat.py` 跑 0001 的向量：twist 检出未合补丁时 SKIP（不是 PASS），
 合了才真正跑。`--check`/`--selftest` 的实测数字记在 `twist_patches/VERIFY.txt`。
+
+## 按 twist 2026-12 布局生成（默认路径）
+
+`bootstrap` 默认 `--layout twist`，产物是 twist 那个布局的镜像，不是我们自创的形状：
+
+```sh
+python3 -m pkgen.cli bootstrap --plan deployments/protein_fold.yaml --out out/protein_fold_twist
+python3 -m pkgen.cli check-contract --deploy-policy out/protein_fold_twist/deploy_policy --deployment protein_fold
+```
+
+| 位置 | 内容 | 为什么是它 |
+| --- | --- | --- |
+| `contracts/supported_ops.h` | 全闭包 opid 数组 + 计数 | twist 的闭包契约只有这一处 |
+| `families/<fam>/{ops.h,policy.h,commands.cpp,CMakeLists.txt}` | 一行策略、一族闭包、一个命令实现 | `families/CMakeLists.txt` 靠 glob 找目录，族不点族名 |
+| `families/<fam>/{qualified.yaml,registry.yaml}` | 注册与合格声明 | 模型匹配走 arch 表，不走代码 |
+| `families/family_policies.h`、`plugin/attention_commands.cpp` | 两个注册点 | 少一个就是"策略存在但没有命令"的运行时炸点 |
+| `families/attention_policy.h` | 数据侧接口的**带指纹副本** | twist 没给公共的家，副本 + 指纹比相对路径能活 |
+| `graphs/SEGMENTATION.md` | 无图的理由与切图约束 | 生成器不造拓扑 |
+
+编译门：`contracts/supported_ops.h`、`families/<fam>/<fam>_ops.h`、`families/<fam>/<fam>_policy.h`
+三份各跑一次 `-fsyntax-only`，配 `patches/pkgen_provisional_ids.h` 顶替未合并的注册表补丁。
+
+判据在 `tests/test_twist_layout.py`（8 条）：族目录齐备、`resolve_ops` 不许给已有族二次发号
+（`LayerNorm` 必须复用 `KRT_OP_LAYERNORM=25`）、契约与闭包数量一致、不造假图、
+两个注册点都指向该族、部署根缺 host 骨架时 `FATAL_ERROR`、三份头能编、`check_contract_copy`
+能判出 stale。twist 检出不在时这些测试 SKIP 而不是 PASS。

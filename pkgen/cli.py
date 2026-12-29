@@ -144,6 +144,38 @@ def cmd_bootstrap(args: argparse.Namespace) -> int:
         return 2
 
     args.out = args.out or str(DEFAULT_OUT / plan.deployment)
+    if args.layout == "twist":
+        from .twist_layout import emit_twist_layout, family_dir_name, resolve_ops
+        out = emit_twist_layout(plan, profile, args.out, inventory)
+        fam = family_dir_name(plan)
+        ops, warnings = resolve_ops(plan, profile)
+        new = [r for r in ops if r.is_new]
+        reused = [r for r in ops if not r.is_new]
+        print(f"layout twist-2026-12 -> {out}/deploy_policy/{plan.deployment}")
+        print(f"  families/{fam}/ 一行策略 + 两个注册点")
+        print(f"  op families {len(ops)}: 新号 {len(new)} + 复用已有号 {len(reused)}")
+        for w in warnings:
+            print("  warn: " + w)
+
+        from .validate import Validator
+        prov = Path(args.out) / "patches" / "pkgen_provisional_ids.h"
+        v = Validator(profile, out, Path(args.out) / "_gate", deployment=plan.deployment)
+        dep = Path(args.out) / "deploy_policy" / plan.deployment
+        gates = [
+            ("contracts/supported_ops.h", dep / "contracts" / "supported_ops.h"),
+            (f"families/{fam}/{fam}_ops.h", dep / "families" / fam / f"{fam}_ops.h"),
+            (f"families/{fam}/{fam}_policy.h", dep / "families" / fam / f"{fam}_policy.h"),
+        ]
+        bad = 0
+        for label, path in gates:
+            r = v.check_header(path, prov)
+            print(f"[{'OK' if r.ok else 'FAIL'}] compile {label}")
+            if not r.ok:
+                bad += 1
+                print(r.err[-2000:])
+        print(f"-> {out}")
+        return 0 if bad == 0 else 1
+
     out = emit_bootstrap(plan, profile, args.out, inventory)
     fams = plan.families()
     reused = sorted(set(plan.reuse.values()))
@@ -164,6 +196,15 @@ def cmd_bootstrap(args: argparse.Namespace) -> int:
         print(r.err[-2000:])
     print(f"-> {out}")
     return 0 if r.ok else 1
+
+
+def cmd_check_contract(args: argparse.Namespace) -> int:
+    from .twist_layout import check_contract_copy
+    profile = TwistProfile.load(args.twist)
+    dep = Path(args.deploy_policy) / args.deployment
+    ok, msg = check_contract_copy(dep, profile)
+    print(("[OK] " if ok else "[STALE] ") + msg)
+    return 0 if ok else 1
 
 
 def plan_source(plan) -> str:
@@ -191,7 +232,17 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--out", default=None)
     p.add_argument("--report", default=None)
     p.add_argument("--twist", default=str(DEFAULT_TWIST))
+    p.add_argument("--layout", choices=("twist", "legacy"), default="twist",
+                   help="twist: 2026-12 one-directory-per-family layout (default); "
+                        "legacy: the pre-reorg flat bootstrap")
     p.set_defaults(fn=cmd_bootstrap)
+
+    p = sub.add_parser("check-contract")
+    p.add_argument("--deploy-policy", required=True,
+                   help="目录，其下是 <deployment>/families/attention_policy.h")
+    p.add_argument("--deployment", required=True)
+    p.add_argument("--twist", default=str(DEFAULT_TWIST))
+    p.set_defaults(fn=cmd_check_contract)
 
     args = ap.parse_args(argv)
     return args.fn(args)

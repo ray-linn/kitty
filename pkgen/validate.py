@@ -104,6 +104,17 @@ class Validator:
         return _run(["g++", "-std=c++17", "-fsyntax-only", "-x", "c++", str(hdr),
                      *self._incs()])
 
+    def check_header(self, header: Path, provisional: Path | None = None) -> CmdResult:
+        """Syntax-check an arbitrary generated header (any layout).
+
+        The 2026-12 layout puts contracts under deploy_policy/<deployment>/, not
+        under out_root/<deployment>/ -- so this takes a path instead of guessing
+        one, and `provisional` carries the not-yet-merged registry names."""
+        cmd = ["g++", "-std=c++17", "-fsyntax-only", "-x", "c++", str(header)]
+        if provisional is not None:
+            cmd += ["-include", str(provisional)]
+        return _run(cmd + self._incs())
+
     def check_policy_closure(self, header: Path, provisional: Path) -> CmdResult:
         """Syntax-check a NEW policy root's closure before its registry patch is
         merged: `provisional` supplies the not-yet-existing KRT_OP_* / KRT_DEP_*
