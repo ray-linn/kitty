@@ -35,9 +35,11 @@ def test_recipe_set_follows_the_closure():
     stems = [a.stem for a in arts]
     assert stems == ["vit_patch_conv", "vit_ops_elementwise", "vit_sdpa"], stems
     ops = {a.op for a in arts}
-    # one TU carries four point-wise ops; the manifest names only the first, so
-    # the coverage claim is checked here, against the closure itself.
-    assert ops == {"KRT_OP_CONV2D", "KRT_OP_LAYERNORM", "KRT_OP_SDPA"}
+    # The symbols are twist's, not the family's: this closure's LayerNorm resolves
+    # to KRT_OP_LAYER_NORM (the id twist already had), so the manifest must name
+    # what the pack can bind, not what the recipe is called.
+    from pkgen.family_plan import registry_name
+    assert ops == {"KRT_OP_CONV2D", registry_name("LayerNorm"), "KRT_OP_SDPA"}
 
 
 def test_constants_come_from_the_plan_geometry():
@@ -82,3 +84,28 @@ def test_emitted_sources_compile(tmp_path, arch):
                             "-o", str(tmp_path / (cu.stem + ".o"))],
                            capture_output=True, text=True)
         assert r.returncode == 0, f"{cu.name}:\n{r.stderr[-2000:]}"
+
+
+def test_no_geometry_means_no_kernel_and_stale_files_are_cleared(tmp_path):
+    """The other two deployments declare their closure but no geometry.
+
+    Guessing constants would put ViT's 768 into an ESMFold kernel, so nothing is
+    emitted. And regeneration must clear the previous run: a leftover TU from
+    another deployment is indistinguishable from a fresh one in a tree listing.
+    """
+    from pkgen.kernels import stage_kernels
+
+    for dep in ("protein_fold", "deepseek_mla"):
+        plan = load_plan(ROOT / "deployments" / f"{dep}.yaml")
+        assert kernels_for(plan) == [], dep
+
+    fam_dir = tmp_path / "deploy_policy" / "protein_fold"
+    fam = "esmfold"
+    stale = fam_dir / "families" / fam
+    stale.mkdir(parents=True)
+    (stale / "vit_patch_conv.cu").write_text("// stale\n", encoding="utf-8")
+    (stale / "kernels.yaml").write_text(
+        "- op: KRT_OP_CONV2D\n  files: vit_patch_conv.cu, vit_patch_conv.h\n", encoding="utf-8")
+    stage_kernels(fam_dir, [], fam, reason="plan has no geometry block")
+    assert not (stale / "vit_patch_conv.cu").exists()
+    assert "# none: plan has no geometry block" in (stale / "kernels.yaml").read_text(encoding="utf-8")

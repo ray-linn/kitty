@@ -26,6 +26,34 @@ from typing import Callable
 
 
 @dataclass
+class RecipeCtx:
+    """What a recipe may know: the deployment it emits into and its geometry.
+
+    A recipe that names a deployment (twist::vit::...) would emit ViT code into
+    the ESMFold pack the moment two closures share a family name — which they do
+    (LayerNorm). Namespace and file stem are therefore derived here, once.
+    """
+    deployment: str
+    family: str                # family dir name, e.g. "esmfold" / "vit" / "mla"
+    closure: frozenset[str]    # registry symbols this deployment actually declares
+    geometry: str              # "Geometry" is resolved on demand
+
+    @property
+    def ns(self) -> str:
+        return f"twist::{self.deployment}::families::{self.family}"
+
+    @property
+    def dns(self) -> str:
+        return f"twist::{self.deployment}::desc"
+
+    def stem(self, suffix: str) -> str:
+        return f"{self.family}_{suffix}"
+
+    def declares(self, op: str) -> bool:
+        return op in self.closure
+
+
+@dataclass
 class KernelSource:
     family: str                # closure family name, e.g. "Conv2d"
     op: str                    # registry symbol, e.g. "KRT_OP_CONV2D"
@@ -62,15 +90,16 @@ def _banner(recipe: str, spec: dict) -> str:
             f"// spec: {kv}\n")
 
 
-def _conv2d(g: Geometry) -> list[KernelSource]:
+def _conv2d(ctx: RecipeCtx, g: Geometry) -> list[KernelSource]:
+    ns, dns = ctx.ns, ctx.dns
     spec = {"patch": g.patch, "in_channels": g.in_channels, "in_h": g.in_h,
             "in_w": g.in_w, "out_channels": g.hidden}
-    header = _banner("vit.patch_conv", spec) + textwrap.dedent(f"""\
+    header = _banner(f"{ctx.deployment}.patch_conv", spec) + textwrap.dedent(f"""\
         #pragma once
         #include <cuda_runtime.h>
         #include <cstdint>
 
-        namespace twist::vit::desc {{
+        namespace {dns} {{
 
         struct PatchConvDesc {{
             const float*    pixels;        // [{g.in_channels}, {g.in_h}, {g.in_w}]
@@ -84,20 +113,20 @@ def _conv2d(g: Geometry) -> list[KernelSource]:
             std::uint32_t   patch;         // {g.patch}
         }};
 
-        }}  // namespace twist::vit::desc
+        }}  // namespace {dns}
 
-        namespace twist::vit::families::vit {{
-        void LaunchPatchConv(const twist::vit::desc::PatchConvDesc& desc, cudaStream_t stream);
-        }}  // namespace twist::vit::families::vit
+        namespace {ns} {{
+        void LaunchPatchConv(const {dns}::PatchConvDesc& desc, cudaStream_t stream);
+        }}  // namespace {ns}
         """)
-    source = _banner("vit.patch_conv", spec) + textwrap.dedent(f"""\
-        #include "vit_patch_conv.h"
+    source = _banner(f"{ctx.deployment}.patch_conv", spec) + textwrap.dedent(f"""\
+        #include "{{stem}}.h"
         #include <cuda_runtime.h>
         #include <cmath>
         #include <cstdint>
         #include <stdexcept>
 
-        namespace twist::vit::families::vit {{
+        namespace {ns} {{
         namespace {{
 
         constexpr std::uint32_t kPatch = {g.patch}u;
@@ -110,7 +139,7 @@ def _conv2d(g: Geometry) -> list[KernelSource]:
             return value;
         }}
 
-        __global__ void patch_conv_kernel(twist::vit::desc::PatchConvDesc desc) {{
+        __global__ void patch_conv_kernel({dns}::PatchConvDesc desc) {{
             const std::uint32_t lane = threadIdx.x & 31u;
             const std::uint32_t warp =
                 blockIdx.y * static_cast<std::uint32_t>(kWarpsPerBlock) + (threadIdx.x >> 5);
@@ -144,7 +173,7 @@ def _conv2d(g: Geometry) -> list[KernelSource]:
 
         }}  // namespace
 
-        void LaunchPatchConv(const twist::vit::desc::PatchConvDesc& desc, cudaStream_t stream) {{
+        void LaunchPatchConv(const {dns}::PatchConvDesc& desc, cudaStream_t stream) {{
             if (desc.pixels == nullptr || desc.weight == nullptr || desc.tokens == nullptr)
                 throw std::runtime_error("patch conv: null plane");
             if (desc.in_w % desc.patch != 0 || desc.in_h % desc.patch != 0)
@@ -158,13 +187,18 @@ def _conv2d(g: Geometry) -> list[KernelSource]:
             patch_conv_kernel<<<blocks, kThreadsPerBlock, 0, stream>>>(desc);
         }}
 
-        }}  // namespace twist::vit::families::vit
+        }}  // namespace {ns}
         """)
-    return [KernelSource("Conv2d", "KRT_OP_CONV2D", "vit_patch_conv", header, source,
-                         "patch embedding as a direct conv", ("vit.patch_conv",))]
+    return [KernelSource("Conv2d", "KRT_OP_CONV2D", ctx.stem("patch_conv"),
+                         _fix(header, ctx, ctx.stem("patch_conv")), _fix(source, ctx, ctx.stem("patch_conv")),
+                         "patch embedding as a direct conv",
+                         (f"{ctx.deployment}.patch_conv",))]
 
 
-def _elementwise(g: Geometry) -> list[KernelSource]:
+def _elementwise(ctx: RecipeCtx, g: Geometry, wanted: tuple[str, ...]) -> list[KernelSource]:
+    ns, dns = ctx.ns, ctx.dns
+    if not wanted:
+        return []
     spec = {"hidden": g.hidden, "eps": g.eps}
     header = _banner("vit.elementwise", spec) + textwrap.dedent("""\
         #pragma once
@@ -189,14 +223,14 @@ def _elementwise(g: Geometry) -> list[KernelSource]:
         }  // namespace twist::vit::desc
 
         namespace twist::vit::families::vit {
-        void LaunchLayerNorm(const twist::vit::desc::LayerNormDesc& desc, cudaStream_t stream);
-        void LaunchGelu(const twist::vit::desc::UnaryDesc& desc, cudaStream_t stream);
-        void LaunchTanh(const twist::vit::desc::UnaryDesc& desc, cudaStream_t stream);
-        void LaunchAdd(const twist::vit::desc::AddDesc& desc, cudaStream_t stream);
+        void LaunchLayerNorm(const {dns}::LayerNormDesc& desc, cudaStream_t stream);
+        void LaunchGelu(const {dns}::UnaryDesc& desc, cudaStream_t stream);
+        void LaunchTanh(const {dns}::UnaryDesc& desc, cudaStream_t stream);
+        void LaunchAdd(const {dns}::AddDesc& desc, cudaStream_t stream);
         }  // namespace twist::vit::families::vit
         """)
     source = _banner("vit.elementwise", spec) + textwrap.dedent("""\
-        #include "vit_ops_elementwise.h"
+        #include "{{stem}}.h"
         #include <cuda_runtime.h>
         #include <cmath>
         #include <cstdint>
@@ -229,7 +263,7 @@ def _elementwise(g: Geometry) -> list[KernelSource]:
             return out;
         }
 
-        __global__ void layernorm_kernel(twist::vit::desc::LayerNormDesc desc) {
+        __global__ void layernorm_kernel({dns}::LayerNormDesc desc) {
             __shared__ float scratch[8];
             const std::uint32_t row = blockIdx.x;
             const float* x = desc.x + static_cast<std::uint64_t>(row) * desc.width;
@@ -251,7 +285,7 @@ def _elementwise(g: Geometry) -> list[KernelSource]:
             }
         }
 
-        __global__ void gelu_kernel(twist::vit::desc::UnaryDesc desc) {
+        __global__ void gelu_kernel({dns}::UnaryDesc desc) {
             const std::uint64_t stride = static_cast<std::uint64_t>(gridDim.x) * blockDim.x;
             for (std::uint64_t i = static_cast<std::uint64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
                  i < desc.count; i += stride) {
@@ -260,14 +294,14 @@ def _elementwise(g: Geometry) -> list[KernelSource]:
             }
         }
 
-        __global__ void tanh_kernel(twist::vit::desc::UnaryDesc desc) {
+        __global__ void tanh_kernel({dns}::UnaryDesc desc) {
             const std::uint64_t stride = static_cast<std::uint64_t>(gridDim.x) * blockDim.x;
             for (std::uint64_t i = static_cast<std::uint64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
                  i < desc.count; i += stride)
                 desc.y[i] = tanhf(desc.x[i]);
         }
 
-        __global__ void add_kernel(twist::vit::desc::AddDesc desc) {
+        __global__ void add_kernel({dns}::AddDesc desc) {
             const std::uint64_t stride = static_cast<std::uint64_t>(gridDim.x) * blockDim.x;
             for (std::uint64_t i = static_cast<std::uint64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
                  i < desc.count; i += stride)
@@ -281,25 +315,25 @@ def _elementwise(g: Geometry) -> list[KernelSource]:
 
         }  // namespace
 
-        void LaunchLayerNorm(const twist::vit::desc::LayerNormDesc& desc, cudaStream_t stream) {
+        void LaunchLayerNorm(const {dns}::LayerNormDesc& desc, cudaStream_t stream) {
             if (desc.x == nullptr || desc.y == nullptr || desc.width == 0)
                 throw std::runtime_error("vit layernorm: null plane");
             layernorm_kernel<<<desc.rows, kThreads, 0, stream>>>(desc);
         }
 
-        void LaunchGelu(const twist::vit::desc::UnaryDesc& desc, cudaStream_t stream) {
+        void LaunchGelu(const {dns}::UnaryDesc& desc, cudaStream_t stream) {
             if (desc.x == nullptr || desc.y == nullptr)
                 throw std::runtime_error("vit gelu: null plane");
             gelu_kernel<<<grid_for(desc.count), kThreads, 0, stream>>>(desc);
         }
 
-        void LaunchTanh(const twist::vit::desc::UnaryDesc& desc, cudaStream_t stream) {
+        void LaunchTanh(const {dns}::UnaryDesc& desc, cudaStream_t stream) {
             if (desc.x == nullptr || desc.y == nullptr)
                 throw std::runtime_error("vit tanh: null plane");
             tanh_kernel<<<grid_for(desc.count), kThreads, 0, stream>>>(desc);
         }
 
-        void LaunchAdd(const twist::vit::desc::AddDesc& desc, cudaStream_t stream) {
+        void LaunchAdd(const {dns}::AddDesc& desc, cudaStream_t stream) {
             if (desc.a == nullptr || desc.b == nullptr || desc.out == nullptr)
                 throw std::runtime_error("vit add: null plane");
             add_kernel<<<grid_for(desc.count), kThreads, 0, stream>>>(desc);
@@ -307,19 +341,22 @@ def _elementwise(g: Geometry) -> list[KernelSource]:
 
         }  // namespace twist::vit::families::vit
         """)
-    return [KernelSource("LayerNorm", "KRT_OP_LAYERNORM", "vit_ops_elementwise", header, source,
-                         "row layernorm, gelu-erf, add, tanh in one TU",
-                         ("vit.elementwise",))]
+    return [KernelSource("LayerNorm", wanted[0],
+                         ctx.stem("ops_elementwise"),
+                         _fix(header, ctx, ctx.stem("ops_elementwise")), _fix(source, ctx, ctx.stem("ops_elementwise")),
+                         "point-wise ops this closure declares, one TU",
+                         (f"{ctx.deployment}.elementwise",))]
 
 
-def _sdpa(g: Geometry) -> list[KernelSource]:
+def _sdpa(ctx: RecipeCtx, g: Geometry) -> list[KernelSource]:
+    ns, dns = ctx.ns, ctx.dns
     spec = {"heads": g.heads, "head_dim": g.head_dim, "max_tokens": g.max_tokens}
     header = _banner("vit.sdpa", spec) + textwrap.dedent(f"""\
         #pragma once
         #include <cuda_runtime.h>
         #include <cstdint>
 
-        namespace twist::vit::desc {{
+        namespace {dns} {{
 
         inline constexpr std::uint32_t kMaxTokens = {g.max_tokens};
 
@@ -334,14 +371,14 @@ def _sdpa(g: Geometry) -> list[KernelSource]:
             float         scale;  // 1 / sqrt(dim), from config
         }};
 
-        }}  // namespace twist::vit::desc
+        }}  // namespace {dns}
 
-        namespace twist::vit::families::vit {{
-        void LaunchSdpa(const twist::vit::desc::SdpaDesc& desc, cudaStream_t stream);
-        }}  // namespace twist::vit::families::vit
+        namespace {ns} {{
+        void LaunchSdpa(const {dns}::SdpaDesc& desc, cudaStream_t stream);
+        }}  // namespace {ns}
         """)
     source = _banner("vit.sdpa", spec) + textwrap.dedent("""\
-        #include "vit_sdpa.h"
+        #include "{{stem}}.h"
         #include <cuda_runtime.h>
         #include <cmath>
         #include <cstdint>
@@ -396,7 +433,7 @@ def _sdpa(g: Geometry) -> list[KernelSource]:
             return out;
         }
 
-        __global__ void sdpa_kernel(twist::vit::desc::SdpaDesc desc) {
+        __global__ void sdpa_kernel({dns}::SdpaDesc desc) {
             extern __shared__ float scores[];   // [tokens]
             __shared__ float scratch[8];
             const std::uint32_t token = blockIdx.x / desc.heads;
@@ -441,12 +478,12 @@ def _sdpa(g: Geometry) -> list[KernelSource]:
 
         }  // namespace
 
-        void LaunchSdpa(const twist::vit::desc::SdpaDesc& desc, cudaStream_t stream) {
+        void LaunchSdpa(const {dns}::SdpaDesc& desc, cudaStream_t stream) {
             if (desc.q == nullptr || desc.k == nullptr || desc.v == nullptr || desc.out == nullptr)
                 throw std::runtime_error("vit sdpa: null plane");
             if (desc.dim == 0 || desc.tokens == 0 || desc.heads == 0)
                 throw std::runtime_error("vit sdpa: empty geometry");
-            if (desc.tokens > twist::vit::desc::kMaxTokens)
+            if (desc.tokens > {dns}::kMaxTokens)
                 throw std::runtime_error("vit sdpa: token count exceeds the staged score row");
             const std::size_t smem = static_cast<std::size_t>(desc.tokens) * sizeof(float);
             sdpa_kernel<<<desc.tokens * desc.heads, kThreads, smem, stream>>>(desc);
@@ -454,56 +491,115 @@ def _sdpa(g: Geometry) -> list[KernelSource]:
 
         }  // namespace twist::vit::families::vit
         """)
-    return [KernelSource("Sdpa", "KRT_OP_SDPA", "vit_sdpa", header, source,
+    return [KernelSource("Sdpa", "KRT_OP_SDPA", ctx.stem("sdpa"),
+                         _fix(header, ctx, ctx.stem("sdpa")), _fix(source, ctx, ctx.stem("sdpa")),
                          "no-cache no-mask attention, one pass over all tokens",
-                         ("vit.sdpa",))]
+                         (f"{ctx.deployment}.sdpa",))]
 
 
-# family name -> recipe builder. A family absent here has no private kernel: its
-# ops are served by the public set, which is the rule the plan already states.
-RECIPES: dict[str, list[Callable[[Geometry], list[KernelSource]]]] = {
-    "Conv2d": [_conv2d],
-    "LayerNorm": [_elementwise],
-    "Sdpa": [_sdpa],
+def _fix(text: str, ctx: RecipeCtx, stem: str) -> str:
+    """Resolve the context tokens a template leaves behind.
+
+    f-string templates interpolate geometry directly; the ones written as plain
+    strings keep their braces literal and get the namespace/stem tokens here.
+    """
+    return (text.replace("{{stem}}", stem).replace("{{dns}}", ctx.dns).replace("{{ns}}", ctx.ns)
+                .replace("{dns}", ctx.dns)
+                .replace("{ns}", ctx.ns)
+                .replace("{stem}", stem))
+
+
+# family name -> recipe builder. A family absent here has no private kernel.
+RECIPES: dict[str, Callable] = {
+    "Conv2d": _conv2d,
+    "LayerNorm": _elementwise,
+    "Sdpa": _sdpa,
 }
 
-# The families whose emitted TU carries more than the one op named by the key
-# (one block of point-wise code serves four closure entries).
-SERVES: dict[str, tuple[str, ...]] = {
-    "LayerNorm": ("KRT_OP_LAYERNORM", "KRT_OP_GELU_UNARY", "KRT_OP_ADD", "KRT_OP_TANH"),
-}
+# Which point-wise escape this recipe is responsible for, by FAMILY name; the
+# builder maps them through registry_name and emits only the ones this
+# deployment's closure declares (no dead code).
+POINTWISE = ("LayerNorm", "GeluUnary", "Add", "Tanh")
 
 
 def kernels_for(plan) -> list[KernelSource]:
-    """Emit the recipes for the closure families this plan actually declares."""
+    """Emit recipes for the closure families this plan declares, and only those.
+
+    Two refusals, both deliberate: no `geometry:` block means the deployment's
+    constants would have to be guessed, so nothing is emitted; a family outside
+    the closure is dead code for this pack, so nothing is emitted for it either.
+    """
+    if not getattr(plan, "geometry", None):
+        return []
     g = Geometry.of(plan)
-    closure = {getattr(fam, "name", fam) for fam in _closure_names(plan)}
+    from .family_plan import registry_name
+    fams = {fam for fam, _sym in _closure_pairs(plan)}
+    fam = _family_dir(plan)
+    ctx = RecipeCtx(deployment=plan.deployment, family=fam,
+                    closure=frozenset(_closure_symbols(plan)), geometry=str(g))
     out: list[KernelSource] = []
     seen: set[str] = set()
-    for key, builders in RECIPES.items():
-        if key not in closure:
+    for key, build in RECIPES.items():
+        if key not in fams:
             continue
-        for build in builders:
-            for art in build(g):
-                if art.stem in seen:
-                    continue
-                seen.add(art.stem)
-                out.append(art)
+        if build is _elementwise:
+            wanted = tuple(registry_name(f) for f in POINTWISE if f in fams)
+            arts = build(ctx, g, wanted)
+        else:
+            arts = build(ctx, g)
+        for art in arts:
+            if art.stem in seen:
+                continue
+            seen.add(art.stem)
+            out.append(art)
     return out
 
 
-def _closure_names(plan) -> list:
-    """The family names this plan declares: new_public values plus reused enums."""
-    names = {fam for fam, _note in (plan.new_public or {}).values()}
-    names |= set((plan.reuse or {}).values())
-    return sorted(names)
+def _closure_pairs(plan) -> list[tuple[str, str]]:
+    """(family name, registry symbol) for every closure entry the plan declares.
+
+    One naming rule for the whole generator: the symbol comes from registry_name,
+    the same function the layout uses to resolve ops, so a kernel cannot be
+    emitted for a symbol the deployment does not actually carry.
+    """
+    from .family_plan import registry_name
+    pairs: list[tuple[str, str]] = []
+    for fam, _note in (plan.new_public or {}).values():
+        pairs.append((fam, registry_name(fam)))
+    for enum_name in (plan.reuse or {}).values():
+        pairs.append((enum_name, registry_name(enum_name)))
+    return pairs
 
 
-def stage_kernels(dep_dir: Path, artifacts: list[KernelSource], fam: str) -> list[Path]:
+def _closure_symbols(plan) -> list[str]:
+    return sorted({sym for _fam, sym in _closure_pairs(plan)})
+
+
+def _family_dir(plan) -> str:
+    from .twist_layout import family_dir_name
+    return family_dir_name(plan)
+
+
+def stage_kernels(dep_dir: Path, artifacts: list[KernelSource], fam: str,
+                  reason: str = "") -> list[Path]:
     """Write the recipes into the emitted pack and record the manifest."""
     written: list[Path] = []
     target = dep_dir / "families" / fam
     target.mkdir(parents=True, exist_ok=True)
+
+    # A pack regenerated into the same out dir must not keep the previous run's
+    # kernel files: a stale TU is indistinguishable from a fresh one in a tree
+    # listing, and it would be shipped as if this spec had produced it.
+    old = target / "kernels.yaml"
+    if old.exists():
+        for line in old.read_text(encoding="utf-8").splitlines():
+            if line.strip().startswith("files:"):
+                for name in line.split(":", 1)[1].split(","):
+                    p_ = target / name.strip()
+                    if p_.exists():
+                        p_.unlink()
+        old.unlink()
+
     for art in artifacts:
         h = target / f"{art.stem}.h"
         c = target / f"{art.stem}.cu"
@@ -514,6 +610,8 @@ def stage_kernels(dep_dir: Path, artifacts: list[KernelSource], fam: str) -> lis
     manifest = ["# Emitted kernels (GENERATED by pkgen).",
                 "# status: built = the source exists; run = proven against an oracle.",
                 ""]
+    if not artifacts:
+        manifest.append(f"# none: {reason or 'this deployment has no kernel recipe in its closure'}")
     for art in artifacts:
         manifest.append(f"- op: {art.op}")
         manifest.append(f"  family: {art.family}")
