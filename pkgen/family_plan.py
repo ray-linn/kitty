@@ -81,6 +81,9 @@ class Plan:
     kv_face: dict = field(default_factory=dict)
     kv_write_op: str = ""
     use_default_artifacts: bool = False
+    # The checkpoint's geometry, the only place emitted kernel constants may come
+    # from (kernel recipes read it; nothing else may hard-code it either).
+    geometry: dict = field(default_factory=dict)
 
     def profile_deps(self) -> dict[str, int]:
         return {self.deployment_symbol: self.deployment_id}
@@ -147,6 +150,7 @@ def load_plan(path: str | Path) -> Plan:
         kv_face=raw.get("kv_face") or {},
         kv_write_op=str(raw.get("kv_write_op", "")),
         use_default_artifacts=bool(raw.get("use_default_artifacts")),
+        geometry=dict(raw.get("geometry") or {}),
     )
     b = raw["buckets"]
 

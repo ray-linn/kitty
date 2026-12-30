@@ -165,6 +165,16 @@ def cmd_bootstrap(args: argparse.Namespace) -> int:
         for w in warnings:
             print("  warn: " + w)
 
+        from .kernels import kernels_for, stage_kernels
+        arts = kernels_for(plan)
+        if arts:
+            files = stage_kernels(
+                Path(args.out) / "deploy_policy" / plan.deployment, arts, fam)
+            print(f"  kernels: {len(arts)} recipe(s) -> "
+                  f"{', '.join(a.stem for a in arts)} ({len(files)} files)")
+        else:
+            print("  kernels: none (no closure family has a private recipe)")
+
         from .validate import Validator
         prov = Path(args.out) / "patches" / "pkgen_provisional_ids.h"
         v = Validator(profile, out, Path(args.out) / "_gate", deployment=plan.deployment)

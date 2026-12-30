@@ -15,6 +15,20 @@ dtype: BF16
 arch: ViT
 source_report: out/vit_discovery_report.json
 
+# 这份 checkpoint 的几何，核常量的唯一来源（spec 不给生成器自由发挥的余地）：
+# 12 层 / hidden 768 / qkv 2304 / MLP 3072 / 1000 类 / 197 token / 16x16 patch。
+geometry:
+  patch: 16
+  in_channels: 3
+  in_h: 224
+  in_w: 224
+  hidden: 768
+  tokens: 197
+  heads: 12
+  head_dim: 64
+  max_tokens: 2048
+  eps: 0.00001
+
 buckets:
   reuse:
     # dense_llm 公共集里唯一真正同义的一项：无 bias 的 2D/3D GEMM。
